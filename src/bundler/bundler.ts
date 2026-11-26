@@ -13,7 +13,7 @@ import { MountService } from '../mounts/MountService';
 import type { SandboxMount } from '../mounts/mountState';
 import type { IDisposable } from '../utils/Disposable';
 import { APP_ROOT, MANIFEST_SIDECAR_PATH, underAppRoot } from '../fsLayout';
-import { isTransformable, rootRuntimeDependencies } from '@immediately-run/transpiler';
+import { browserExcludedPackages, isTransformable, rootRuntimeDependencies } from '@immediately-run/transpiler';
 import { ArtifactStore, type MdxMetadataAdditive, type SeedResult } from './artifacts/artifactStore';
 import { formatStampMismatch } from './artifacts/artifactIndex';
 import { getEmbeddedToolchain } from './artifacts/embeddedToolchain';
@@ -23,6 +23,7 @@ import { DEFAULT_EXTENSIONS, importerAwareExtensions } from '../resolver/utils/e
 import {
   resolveSelfHostVersionDetailed,
   fetchVendoredModule,
+  fileHashesOf,
   SelfHostResolutionError,
   type VendorTiming,
 } from './registryResolvedModules';
@@ -58,9 +59,9 @@ import { retryFetch, registerImmutableUrlPrefix } from '../utils/fetch';
 import { basename, dirname } from '../utils/path';
 import { FrontmatterParseResult, parseFrontmatter } from '@immediately-run/transpiler';
 import { withHeadings } from './headings';
+import { isFrontmatterSource } from './frontmatterSource';
 import {
   bindContext,
-  globToRegex,
   CopyOnWrite,
   InMemory,
   mount,
@@ -129,7 +130,15 @@ function reportSeedDiagnostics(seed: MdxMetadataAdditive): void {
   }
 }
 
-const DEFAULT_SDK_VERSION = '0.16.0';
+// The SDK an app that declares none resolves (SDK_PACKAGING_SPEC §5.1(c)). It must be
+// recent enough to define every component the current transpiler emits — a default
+// that predates one fails the first file that uses it ("Expected component
+// `HeadingAnchor` to be defined" on 0.16.0, 2026-11-23). defaultSdkVersion.test.ts
+// holds that. The deploy workflow and site-main's verify-sdk-integrity.js extract the
+// version from the FIRST match of the constant's name, an equals sign and a quoted
+// literal in this file: keep the declaration below a single-quoted literal, and never
+// write that shape anywhere above it (a comment included).
+export const DEFAULT_SDK_VERSION = '0.96.0';
 
 // Oldest version each self-hosted module may pin (SDK_PACKAGING_SPEC §5.1(b)).
 // Pins below the floor fail closed at resolve time: 0.2.7 ships a fatal
@@ -190,8 +199,10 @@ interface IBundlerOpts {
   mounts: MountService;
 }
 
-const extractMetadata = (file: ISandboxFile): FrontmatterParseResult | null => {
-  if (file.path.endsWith('.mdx')) {
+// Exported for its adoption test (R3-1349, `frontmatterAdoption.test.ts`): the test feeds
+// the production function, not a copy.
+export const extractMetadata = (file: ISandboxFile): FrontmatterParseResult | null => {
+  if (isFrontmatterSource(file.path)) {
     try {
       const parseResult = parseFrontmatter(file.code);
       if (Object.keys(parseResult.data).length > 0) {
@@ -326,6 +337,11 @@ export class Bundler {
   // the top of `compile()`).
   private mountsReady = false;
   private lastMetadata: Map<string, Record<string, any>> = new Map();
+  // Store keys whose current row came from a frontmatter sidecar rather than a live
+  // parse. The spot-verify checks only these: a live row is the parser's own output (and
+  // carries the additive `headings` field a re-parse of the source does not), so
+  // comparing it would call a benign publisher's page forged.
+  private sidecarSeededMetadata = new Set<string>();
   // Host-pinned SDK integrity hashes (SDK_PACKAGING_SPEC §5.2), set from
   // IInitConfig before the initial compile; undefined → verification skipped.
   private sdkIntegrity?: SdkIntegrity;
@@ -672,7 +688,20 @@ export class Bundler {
     // The names only the SDK supplied (the root did not declare them), so a git library's
     // differing range is reported as losing to the SDK's peer, not to an app pin.
     const implicitPeerNames = new Set(Object.keys(sdkPeers).filter((name) => !(name in rootDependencies)));
-    let dependencies = { ...sdkPeers, ...rootDependencies };
+    // R3-1384: a package the root maps to `false` in `browser` is never resolved or fetched.
+    // The resolver already maps the root's imports of it (and its subpaths) to EMPTY_SHIM
+    // through the same field; what remained was the manifest, which still resolved and
+    // preloaded it, so a failing CLI-only package broke the boot. `rootRuntimeDependencies`
+    // drops it from the root's own map (the CLI's echo reads the same map); the SDK's
+    // implicit peers, a git library's dependencies and the preset's additions are filtered
+    // below so none of them brings it back. An excluded implicit peer (`react`) stays
+    // excluded: the author asked for it.
+    const browserExcluded = browserExcludedPackages(this.parsedPackageJSON);
+    const withoutExcluded = (deps: Record<string, string>): Record<string, string> =>
+      browserExcluded.size
+        ? Object.fromEntries(Object.entries(deps).filter(([name]) => !browserExcluded.has(name)))
+        : deps;
+    let dependencies = withoutExcluded({ ...sdkPeers, ...rootDependencies });
     if (Object.keys(dependencies).length > 0) {
       // R3-844: the lockset echo the CLI writes mirrors the PRE-strip input —
       // `computeInputDepMap` over the root runtime deps, git-form entries
@@ -712,10 +741,11 @@ export class Bundler {
       if (Object.keys(contributed).length) {
         dependencies = { ...contributed, ...dependencies };
       }
-      dependencies = nullthrows(
-        this.preset,
-        'Preset needs to be defined when loading node modules',
-      ).augmentDependencies(dependencies);
+      dependencies = withoutExcluded(
+        nullthrows(this.preset, 'Preset needs to be defined when loading node modules').augmentDependencies(
+          dependencies,
+        ),
+      );
 
       await this.moduleRegistry.fetchManifest(dependencies, true, await this.readSidecarLockset(), locksetEcho);
 
@@ -780,6 +810,10 @@ export class Bundler {
     try {
       return await promise;
     } catch (err) {
+      // R3-1383 — a declared package that failed to load is served by a stub that throws its
+      // recorded error when evaluated; a subpath of it (`csv-parse/sync`) lands on that stub.
+      const deferred = this.moduleRegistry.deferredFailurePath(specifier);
+      if (deferred !== null) return deferred;
       // R3-820 — an esm.sh-fallback package's DEEP SUBPATH import (e.g.
       // `sql.js/dist/sql-asm.js`) fails here because the fallback synthesis
       // registers only the package root: the file map has no subpath file for
@@ -819,7 +853,7 @@ export class Bundler {
   private async _transformModule(path: string): Promise<Module> {
     let module = this.modules.get(path);
     if (module) {
-      if (module.compiled != null) {
+      if (module.isCompiled) {
         return Promise.resolve(module);
       } else {
         // compilation got reset, we re-read the source to ensure it's the latest version.
@@ -957,7 +991,7 @@ export class Bundler {
   private async adoptSeededModules(): Promise<void> {
     for (const path of this.artifactStore.seededPathList()) {
       const existing = this.modules.get(path);
-      if (!existing || existing.compiled != null) continue;
+      if (!existing || existing.isCompiled) continue;
       const hit = await this.artifactStore.consult(path);
       if (!hit) continue;
       const seeded = new Module(path, hit.content, true, this);
@@ -969,7 +1003,7 @@ export class Bundler {
   /** Transform file at a certain absolute path */
   async transformModule(path: string): Promise<Module> {
     let module = this.modules.get(path);
-    if (module && module.compiled != null) {
+    if (module && module.isCompiled) {
       return Promise.resolve(module);
     }
     return this.transformationQueue.addEntry(path, () => {
@@ -996,7 +1030,7 @@ export class Bundler {
     } else {
       if (asset.compilationError != null) {
         throw asset.compilationError;
-      } else if (asset.compiled == null) {
+      } else if (!asset.isCompiled) {
         throw new BundlerError(
           `Asset "${id}" has not been compiled — its source likely failed to load ` +
             `(a failed fetch: a network error or a GitHub API rate limit).`,
@@ -1129,7 +1163,9 @@ export class Bundler {
           rel: v.path.startsWith(prefix) ? v.path.slice(prefix.length) : v.path,
           content: v.content,
         })),
-        expectedHashes,
+        // The pin minus its transport entry: a bundle is unpacked, never vendored, and
+        // every file that came out of it is checked here against its own hash.
+        fileHashesOf(expectedHashes),
       );
       if (!result.ok) {
         console.warn(`[security] sdk-integrity:mismatch ${moduleName}`, {
@@ -1531,9 +1567,10 @@ export class Bundler {
     // §5.7 byte check PLUS the §3 frontmatter extension: the sampled sources are
     // re-read anyway, so also re-derive their frontmatter and compare to the seeded
     // store — the only runtime path that can catch a forged/divergent sidecar (the
-    // consult-HIT path never re-reads a covered `.mdx`; verify-on-read is dead).
+    // consult-HIT path never re-reads a covered source; verify-on-read is dead).
     const verdict = await this.artifactStore.spotVerify(undefined, {
-      frontmatterOf: (appPath) => this.lastMetadata.get(appPath),
+      frontmatterOf: (appPath) =>
+        this.sidecarSeededMetadata.has(appPath) ? this.lastMetadata.get(appPath) : undefined,
     });
     if (!verdict.tampered) return;
     // §8.14 security event (logged here; the actionable channel is the message below).
@@ -1575,16 +1612,15 @@ export class Bundler {
       );
       const version = resolvedVersion.version;
       if (resolvedVersion.source === 'default') {
-        // R3-289: the silent 0.16.0 landmine, made loud. An app that declares no
-        // SDK at all still works ("a plain dependency that just works"), but the
-        // author should SEE that the platform chose for them — the default is
-        // dozens of releases behind the current SDK and whatever breaks there
-        // surfaces far from the cause.
+        // R3-289: taking the default is loud. An app that declares no SDK at all
+        // still works ("a plain dependency that just works"), but the author should
+        // SEE that the platform chose for them — the default moves when the platform
+        // raises it, and whatever breaks then surfaces far from the cause.
         logger.warn(
           `No ${moduleName} declaration found in this app's package.json (neither ` +
             `"dependencies" nor "peerDependencies") — serving the platform default ` +
-            `${DEFAULT_SDK_VERSION}, which is far from the newest release. Pin the SDK ` +
-            `(e.g. "${moduleName}": "^0.57.0") to control the version you run on.`,
+            `${version}, which changes when the platform raises it. Pin the SDK ` +
+            `(e.g. "${moduleName}": "^${version}") to control the version you run on.`,
         );
       }
       const baseUrl = `${base.replace(/\/$/, '')}/v/${version}`;
@@ -1652,7 +1688,7 @@ export class Bundler {
     // Cached path (MDX_CONTENT_COLLECTIONS_SPEC §1.3): seed the store from the
     // frontmatter sidecar — a blob-SHA-confined JSON — instead of the recursive
     // walk + per-file read across the COW port. Clean covered files come from JSON;
-    // modified `.mdx` (dirty set, parent-attested — no in-iframe walk) re-scan live;
+    // modified `.mdx`/`.md` (dirty set, parent-attested — no in-iframe walk) re-scan live;
     // an absent/rejected sidecar falls through to the full live walk below.
     //
     // The seed covers every artifact root, not just `/app` (MDX_FROM_MOUNT_SPEC §3), so a
@@ -1694,24 +1730,25 @@ export class Bundler {
       logger.warn(`MDX metadata sidecar unusable (${seed.unusable}) — live-scanning frontmatter instead.`);
       // fall through to the live walk
     } else if (seed.present) {
-      // Modified `.mdx` re-scan live (cache==live under edits); the rest is covered.
+      // Modified sources re-scan live (cache==live under edits); the rest is covered.
+      // A sidecar written before the CLI emitted `.md` rows covers no `.md` file, and a
+      // clean `.md` is pre-transpiled, so its first read is a consult HIT that never
+      // reaches `refreshMetadata`: on such a cached boot a clean `.md` page has no row
+      // for the whole session, until the CLI's sidecar carries `.md` rows.
       await Promise.all(
-        [...this.dirtyPaths]
-          .filter((relPath) => relPath.endsWith('.mdx'))
-          .map(async (relPath) => {
-            const appPath = underAppRoot(relPath);
-            try {
-              const source = await this.fs.readFileAsync(appPath);
-              this.refreshMetadata(appPath, source);
-            } catch {
-              /* deleted/unreadable — no entry, matching a live scan */
-            }
-          }),
+        [...this.dirtyPaths].filter(isFrontmatterSource).map(async (relPath) => {
+          const appPath = underAppRoot(relPath);
+          try {
+            const source = await this.fs.readFileAsync(appPath);
+            this.refreshMetadata(appPath, source);
+          } catch {
+            /* deleted/unreadable — no entry, matching a live scan */
+          }
+        }),
       );
       return;
     }
 
-    const re = globToRegex('/**/*.mdx');
     const zenFsLayer = this.fs;
     const fsp = zenFsLayer.boundContext.fs.promises;
 
@@ -1723,8 +1760,8 @@ export class Bundler {
     // Resolving each absolute subpath through the vfs (the way file reads already
     // do) avoids it; a subdirectory that still can't be listed is skipped rather
     // than aborting the whole scan. Scope stays the repo (`APP_ROOT`) — dynamic
-    // mounts (e.g. `/firestore`) and virtual node_modules aren't app-MDX sources.
-    const mdxFiles: string[] = [];
+    // mounts (e.g. `/firestore`) and virtual node_modules aren't app content sources.
+    const sourceFiles: string[] = [];
     const walk = async (dir: string): Promise<void> => {
       let names: string[];
       try {
@@ -1742,14 +1779,14 @@ export class Bundler {
             return; // vanished between readdir and stat — skip
           }
           if (isDir) await walk(full);
-          else if (full.match(re)) mdxFiles.push(full);
+          else if (isFrontmatterSource(full)) sourceFiles.push(full);
         }),
       );
     };
     await walk(APP_ROOT);
 
     await Promise.all(
-      mdxFiles.map(async (filepath) => {
+      sourceFiles.map(async (filepath) => {
         try {
           const source = await zenFsLayer.readFileAsync(filepath);
           this.refreshMetadata(filepath, source);
@@ -1789,6 +1826,7 @@ export class Bundler {
    * any artifact root's sidecar can seed (MDX_FROM_MOUNT_SPEC §3).
    */
   private seedMetadataEntry(modulePath: string, frontmatter: Record<string, any>): void {
+    this.sidecarSeededMetadata.add(modulePath);
     const prev = this.lastMetadata.get(modulePath);
     if (prev && JSON.stringify(prev) === JSON.stringify(frontmatter)) return;
     this.lastMetadata.set(modulePath, frontmatter);
@@ -1801,6 +1839,8 @@ export class Bundler {
     // carries its entry's heading list, ids from the render canon. The author's
     // own `headings` frontmatter key (if any) wins — `withHeadings` is a no-op then.
     const next = parsed ? withHeadings(parsed.data, parsed.content) : undefined;
+    // From here the row (or its absence) is a live parse, whatever a sidecar seeded.
+    this.sidecarSeededMetadata.delete(path);
     // Metadata is keyed by the file's ABSOLUTE module/fs path (e.g.
     // `/app/content/x.mdx`) — the same identifier `module.dynamicImport`, `fs`,
     // and the SDK `<Include>` use. Keeping the metadata key in the file space
@@ -2111,22 +2151,29 @@ export class Bundler {
       this.sideEffectModulePaths = applied;
     }
 
-    const transpiledModules = Array.from(this.modules, ([name, value]) => {
-      return {
-        /**
-         * TODO: adds trailing for backwards compatibility
-         */
-        [name + ':']: {
-          source: {
-            isEntry: entryModule.filepath === value.filepath,
-            fileName: value.filepath,
-            compiledCode: value.compiled,
-          },
+    // APP modules only. This message is structured-cloned into the host on every
+    // compile, where the sandpack client and its React state both hold it — so carrying
+    // the dependency closure put a second copy of every `/node_modules` module's compiled
+    // text in the host process, for a consumer (`useTranspiledCode`, the active file's
+    // compiled view) that only ever looks up an app file. A dependency's text is also
+    // released after it evaluates (`Module.releaseText`), so there is nothing to send.
+    // (An index signature, not `Record<…>`: the wire snapshot records the type as written.)
+    const transpiledModules: {
+      [x: string]: { source: { isEntry: boolean; fileName: string; compiledCode: string | null } };
+    } = {};
+    for (const [name, value] of this.modules) {
+      if (name.startsWith('/node_modules/')) continue;
+      /**
+       * TODO: adds trailing for backwards compatibility
+       */
+      transpiledModules[name + ':'] = {
+        source: {
+          isEntry: entryModule.filepath === value.filepath,
+          fileName: value.filepath,
+          compiledCode: value.compiled,
         },
       };
-    }).reduce((prev, curr) => {
-      return { ...prev, ...curr };
-    }, {});
+    }
 
     this.messageBus.sendMessage(STATE, { state: { transpiledModules } });
 
