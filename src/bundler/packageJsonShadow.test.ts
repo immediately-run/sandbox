@@ -100,6 +100,15 @@ describe('a repo that HAS a package.json keeps it', () => {
     await expect(h.bundler.processPackageJSON()).rejects.toThrow(SyntaxError);
   });
 
+  it('a directory named package.json fails the boot: its listing is not a manifest', async () => {
+    await fs.promises.unlink(PKG);
+    await fs.promises.mkdir(PKG);
+    await boot(h, { packageJSON: GENERATED });
+    await expect(h.bundler.processPackageJSON()).rejects.toMatchObject({ code: 'EISDIR' });
+    await expect(readRaw(h)).rejects.toMatchObject({ code: 'EISDIR' });
+    expect(h.bundler.parsedPackageJSON).toBeNull();
+  });
+
   it('a read error is not "no manifest" when the SDK version is picked', async () => {
     await boot(h, {});
     breakManifestReads(h);

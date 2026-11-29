@@ -1113,7 +1113,10 @@ export class Bundler {
    */
   private async readManifest(): Promise<string> {
     try {
-      return await this.fs.readFileAsync(underAppRoot('/package.json'));
+      const path = underAppRoot('/package.json');
+      // The probe is what makes the read refuse a directory of that name.
+      await this.fs.isFileAsync(path);
+      return await this.fs.readFileAsync(path);
     } catch (err) {
       if (this.configPackageJSON && isNotFoundError(err)) {
         return JSON.stringify(this.configPackageJSON);

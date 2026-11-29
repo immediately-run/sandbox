@@ -19,6 +19,10 @@ export interface FsSnapshotEntry {
  *  memory instead of per-file Port round-trips (R3-49b ZenFS batch hydration). */
 export type FsSnapshot = FsSnapshotEntry[];
 
+/** What a path was last seen to be. 'other' exists but is not a file (a directory), so it
+ *  must never answer a read as not found. */
+type PathKind = 'file' | 'other' | 'absent';
+
 /**
  * The bundler's filesystem (R3-48 G0-4): a read-memoizing view over a single
  * `@zenfs/core` bound context whose mount table routes `/app` (Port), `/node_modules`
@@ -38,7 +42,7 @@ export class CachedFS {
   readonly name = 'zenfs';
   private fileCache: Map<string, string> = new Map();
   private bytesCache: Map<string, Uint8Array> = new Map();
-  private isFileCache: Map<string, boolean> = new Map();
+  private pathKindCache: Map<string, PathKind> = new Map();
   // In-flight reads, keyed by path: concurrent reads of the SAME path share one
   // underlying `boundContext` read. Without this, N concurrent reads of one file
   // (e.g. every node_modules resolution reading the same package.json under the
@@ -117,7 +121,7 @@ export class CachedFS {
 
     this.fileCache.delete(normalized);
     this.bytesCache.delete(normalized);
-    this.isFileCache.delete(normalized);
+    this.pathKindCache.delete(normalized);
     this.pendingChanges.add(normalized);
     this.onFileChangedEmitter.fire({ path: normalized, eventType });
   }
@@ -130,7 +134,7 @@ export class CachedFS {
   }
 
   resetCache(): void {
-    this.isFileCache = new Map();
+    this.pathKindCache = new Map();
   }
 
   /**
@@ -148,7 +152,7 @@ export class CachedFS {
     const normalized = withLeadingSlash(path);
     this.fileCache.delete(normalized);
     this.bytesCache.delete(normalized);
-    this.isFileCache.delete(normalized);
+    this.pathKindCache.delete(normalized);
   }
 
   /**
@@ -176,7 +180,7 @@ export class CachedFS {
     }
     await this.boundContext.fs.promises.writeFile(path, content);
     this.fileCache.set(path, content);
-    this.isFileCache.set(path, true);
+    this.pathKindCache.set(path, 'file');
   }
 
   /**
@@ -188,7 +192,7 @@ export class CachedFS {
     await this.boundContext.fs.promises.unlink(path).catch(() => undefined);
     this.fileCache.delete(path);
     this.bytesCache.delete(path);
-    this.isFileCache.set(path, false);
+    this.pathKindCache.set(path, 'absent');
   }
 
   /**
@@ -207,7 +211,7 @@ export class CachedFS {
       } else {
         this.bytesCache.set(normalized, content);
       }
-      this.isFileCache.set(normalized, true);
+      this.pathKindCache.set(normalized, 'file');
     }
     return snapshot.length;
   }
@@ -218,8 +222,13 @@ export class CachedFS {
       return cached;
     }
 
-    if (this.isFileCache.get(path) === false) {
+    const kind = this.pathKindCache.get(path);
+    if (kind === 'absent') {
       throw Object.assign(new Error(`File ${path} not found`), { code: 'ENOENT' });
+    }
+    // ZenFS answers a directory read with the directory's encoded listing, not an error.
+    if (kind === 'other') {
+      throw Object.assign(new Error(`${path} is not a file`), { code: 'EISDIR' });
     }
 
     // Share one underlying read across concurrent callers for the same path.
@@ -231,7 +240,7 @@ export class CachedFS {
         const content = await this.boundContext.fs.promises.readFile(path, 'utf8');
         const str = content as unknown as string;
         this.fileCache.set(path, str);
-        this.isFileCache.set(path, true);
+        this.pathKindCache.set(path, 'file');
         return str;
       } catch (err) {
         // Only a GENUINE absence may negatively cache the path. A transient error
@@ -239,7 +248,7 @@ export class CachedFS {
         // permanently mark an existing file as missing — leave it uncached so a
         // later read retries.
         if (isNotFoundError(err)) {
-          this.isFileCache.set(path, false);
+          this.pathKindCache.set(path, 'absent');
         }
         throw err;
       } finally {
@@ -261,7 +270,7 @@ export class CachedFS {
     }
     const content = (await this.boundContext.fs.promises.readFile(path)) as unknown as Uint8Array;
     this.bytesCache.set(path, content);
-    this.isFileCache.set(path, true);
+    this.pathKindCache.set(path, 'file');
     return content;
   }
 
@@ -270,22 +279,22 @@ export class CachedFS {
       return true;
     }
 
-    const cached = this.isFileCache.get(path);
+    const cached = this.pathKindCache.get(path);
     if (cached !== undefined) {
-      return cached;
+      return cached === 'file';
     }
 
     try {
       const stats = await this.boundContext.fs.promises.stat(path);
       const isFile = stats.isFile();
-      this.isFileCache.set(path, isFile);
+      this.pathKindCache.set(path, isFile ? 'file' : 'other');
       return isFile;
     } catch (err) {
       // A genuine absence is cached as "not a file"; a transient/unexpected error
       // is NOT cached (else a one-off failure permanently hides an existing file),
       // and is reported as "not currently a file" without poisoning the cache.
       if (isNotFoundError(err)) {
-        this.isFileCache.set(path, false);
+        this.pathKindCache.set(path, 'absent');
       }
       return false;
     }
