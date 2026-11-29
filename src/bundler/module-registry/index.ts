@@ -607,6 +607,11 @@ export class ModuleRegistry {
           ...module.files,
           'package.json': { ...manifest, c: manifestCode },
         };
+        if (module.version !== index.version) {
+          logger.warn(
+            `Fallback ${name}: synthesized root resolved independently from ${module.version}; raw package files pinned to ${index.version}. A publish between origins can cause version skew.`,
+          );
+        }
         module.version = index.version;
         this.fallbackPublishedManifests.set(name, index.packageJSON);
         this.bundler.invalidatePackageFileIndex(name, [...Object.keys(index.files), 'package.json']);

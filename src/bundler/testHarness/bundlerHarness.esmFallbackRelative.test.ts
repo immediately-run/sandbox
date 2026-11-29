@@ -9,6 +9,7 @@ import { ModuleNotFoundError } from '../../errors/ModuleNotFound';
 import { fetchManifest, fetchModule } from '../module-registry/module-cdn';
 import type { EsmFallbackPackageIndex } from '../module-registry/esm-fallback';
 import { EsmFallbackIndexRequired } from '../module-registry/esm-fallback';
+import * as logger from '../../utils/logger';
 
 jest.mock('../module-registry/module-cdn', () => ({
   ...jest.requireActual('../module-registry/module-cdn'),
@@ -180,7 +181,7 @@ it('genuine misses, other packages and mount/app paths do not broaden the index 
 
 it('a named export miss hydrates its canonical target and keeps the synthesized root', async () => {
   const registry = h.bundler.moduleRegistry;
-  await registry.fetchManifest({ 'named-export-fixture': '1.2.3' });
+  await registry.fetchManifest({ 'named-export-fixture': '^1.2.3' });
   await registry.preloadModules();
   await h.bundler.fs.readFileAsync('/node_modules/named-export-fixture/package.json'); // old manifest cached
   const rootBefore = registry.modules.get('named-export-fixture')!.files['index.js'];
@@ -204,7 +205,14 @@ it('a named export miss hydrates its canonical target and keeps the synthesized 
     files: { 'dist/named.cjs': Buffer.byteLength(code) },
   }));
   registry.setEsmFallbackPackageIndexLoader(loader);
-  const target = await h.bundler.resolveAsync('named-export-fixture/answer', underAppRoot('/src/main.ts'));
+  const warning = jest.spyOn(logger, 'warn');
+  let target: string;
+  try {
+    target = await h.bundler.resolveAsync('named-export-fixture/answer', underAppRoot('/src/main.ts'));
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining('raw package files pinned to 1.2.3'));
+  } finally {
+    warning.mockRestore();
+  }
   expect(target).toBe('/node_modules/named-export-fixture/dist/named.cjs');
   const module = await h.bundler.transformModule(target);
   await h.bundler.moduleFinishedPromise(target);

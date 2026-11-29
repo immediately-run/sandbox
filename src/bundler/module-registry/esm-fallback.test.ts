@@ -107,6 +107,18 @@ describe('relative fallback package admission', () => {
 });
 
 describe('native fallback file index', () => {
+  it('accepts the recorded real UNPKG metadata response for the staged frontmatter package', async () => {
+    const metadata = readFileSync(join(__dirname, '../testHarness/fixtures/unpkg/mdx-plugins-0.8.0.meta.json'), 'utf8');
+    mockedRetryFetch.mockReset();
+    mockedRetryFetch.mockResolvedValueOnce(jsonResponse('{"version":"0.8.0"}'));
+    mockedRetryFetch.mockResolvedValueOnce(jsonResponse(metadata));
+    const index = await nativeEsmFallbackPackageIndexLoader('@immediately-run/mdx-plugins', '0.8.0');
+    expect(index.version).toBe('0.8.0');
+    expect(index.files['dist/frontmatter.cjs']).toBe(20820);
+    expect(Object.keys(index.files)).toHaveLength(15);
+    expect(mockedRetryFetch.mock.calls[1][0]).toBe('https://unpkg.com/@immediately-run/mdx-plugins@0.8.0/?meta');
+  });
+
   let serial = 0;
   const load = async (change: (data: any) => void = () => undefined) => {
     const name = `index-fixture-${serial++}`;
