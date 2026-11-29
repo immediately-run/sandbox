@@ -141,9 +141,6 @@ export class RegistryFS extends FileSystem {
   // --- content (lazy fetch + cache) ---------------------------------------
 
   private async getContent(path: string): Promise<string> {
-    const cached = this.contentCache.get(path);
-    if (cached !== undefined) return cached;
-
     const { moduleName, relPath } = this.parsePath(path);
     const module = moduleName ? this.registry.modules.get(moduleName) : undefined;
     const file = module?.files[relPath];
@@ -153,9 +150,14 @@ export class RegistryFS extends FileSystem {
 
     // Inlined content (`{ c, d, t }`); a number means listed-but-not-inlined.
     if (typeof file === 'object') {
-      this.contentCache.set(path, file.c);
+      // The registry owns this string and can publish updated package metadata.
+      // Caching another copy here would hide those updates from the resolver.
+      this.contentCache.delete(path);
       return file.c;
     }
+
+    const cached = this.contentCache.get(path);
+    if (cached !== undefined) return cached;
 
     let promise = this.inflight.get(path);
     if (!promise) {
@@ -171,9 +173,9 @@ export class RegistryFS extends FileSystem {
   }
 
   private cachedSize(path: string, file: object | number): number {
+    if (typeof file === 'object') return byteLength((file as { c: string }).c);
     const cached = this.contentCache.get(path);
     if (cached !== undefined) return byteLength(cached);
-    if (typeof file === 'object') return byteLength((file as { c: string }).c);
     return file; // a numeric entry is the file's byte size (sandpack-cdn convention)
   }
 

@@ -1,6 +1,12 @@
 import { ESM_ORIGIN, unpkgFileUrl } from '../moduleOrigins';
 import { ICDNModule } from './module-cdn';
 import { retryFetch } from '../../utils/fetch';
+import { dirname, join, normalize } from '../../utils/path';
+import { parseNodeModulePath } from './cdnLayoutResolve';
+import * as logger from '../../utils/logger';
+
+// These spellings can change meaning when placed in an HTTP file URL.
+const AMBIGUOUS_PATH_CHARACTERS = /[\\\0%?#]/;
 
 // esm.sh fallback for packages the primary dependency CDN (blazingly.io) cannot
 // resolve — most often a version newer than its npm mirror has ingested. esm.sh
@@ -182,6 +188,43 @@ export function parseBareSubpath(specifier: string): { name: string; subpath: st
   return split && split.subpath ? split : null;
 }
 
+/** A relative dependency may hydrate only its importer's own fallback package,
+ * never another package, an app/mount path, or a URL-shaped spelling. */
+export function relativeFallbackPackage(specifier: string, filename: string): string | null {
+  if (!(specifier === '.' || specifier === '..' || specifier.startsWith('./') || specifier.startsWith('../'))) {
+    return null;
+  }
+  if (AMBIGUOUS_PATH_CHARACTERS.test(specifier) || AMBIGUOUS_PATH_CHARACTERS.test(filename)) return null;
+  const importer = parseNodeModulePath(filename);
+  const target = parseNodeModulePath(join(dirname(filename), specifier));
+  return importer && target?.pkg === importer.pkg ? importer.pkg : null;
+}
+
+export interface EsmFallbackPackageIndex {
+  version: string;
+  files: Record<string, number>;
+  packageJSON: string;
+}
+export type EsmFallbackPackageIndexLoader = (name: string, range: string) => Promise<EsmFallbackPackageIndex>;
+
+function publishedSubpathExports(packageJSON: string): Record<string, unknown> {
+  const exports = JSON.parse(packageJSON)?.exports;
+  if (!exports || typeof exports !== 'object' || Array.isArray(exports)) return {};
+  return Object.fromEntries(Object.entries(exports).filter(([key]) => key.startsWith('./')));
+}
+
+/** Raw URL redirects do not preserve a named export's actual file directory. */
+export class EsmFallbackIndexRequired extends Error {}
+
+/** Retain the synthesized root's identity, while exposing published named and
+ * wildcard subpaths to the existing conditional-exports resolver. */
+export function withFallbackSubpathExports(syntheticJSON: string, publishedJSON: string): string {
+  const subpaths = publishedSubpathExports(publishedJSON);
+  if (Object.keys(subpaths).length === 0) return syntheticJSON;
+  const synthetic = JSON.parse(syntheticJSON);
+  return JSON.stringify({ ...synthetic, exports: { ...subpaths, '.': `./${synthetic.main}` } });
+}
+
 /**
  * Raw-tarball file loader for subpaths of an esm.sh-fallback package. esm.sh
  * serves a package's SUBPATH as a re-export stub whose real chunk imports
@@ -201,9 +244,9 @@ export type EsmFallbackSubpathLoader = (name: string, range: string, subpath: st
 // the exact version, and caching it would freeze the floating resolution
 // across sessions. A failed resolution is not a fact — the memo entry is
 // dropped so the next materialization re-probes.
-const exactVersions = new Map<string, Promise<string>>();
+const exactVersions = new Map<string, Promise<{ version: string; packageJSON: string }>>();
 
-async function resolveExactVersion(name: string, range: string): Promise<string> {
+async function resolveExactPackage(name: string, range: string): Promise<{ version: string; packageJSON: string }> {
   const key = `${name}@${range}`;
   let promise = exactVersions.get(key);
   if (!promise) {
@@ -214,9 +257,11 @@ async function resolveExactVersion(name: string, range: string): Promise<string>
       });
       // No ok check needed here: bypassing the immutable cache routes through
       // retryFetchUncached, which throws a FetchError on any non-ok response.
-      const pkg = JSON.parse(await response.text()) as { version?: string };
-      if (!pkg.version) throw new Error(`unpkg package.json for ${name}@${range} carries no version`);
-      return pkg.version;
+      const packageJSON = await response.text();
+      const pkg = JSON.parse(packageJSON) as { version?: string };
+      if (typeof pkg.version !== 'string' || !pkg.version)
+        throw new Error(`unpkg package.json for ${name}@${range} carries no version`);
+      return { version: pkg.version, packageJSON };
     })();
     exactVersions.set(key, promise);
     promise.catch(() => exactVersions.delete(key));
@@ -225,11 +270,48 @@ async function resolveExactVersion(name: string, range: string): Promise<string>
 }
 
 export const nativeEsmFallbackSubpathLoader: EsmFallbackSubpathLoader = async (name, range, subpath) => {
-  const version = await resolveExactVersion(name, range);
+  const { version, packageJSON } = await resolveExactPackage(name, range);
+  if (Object.keys(publishedSubpathExports(packageJSON)).length > 0) {
+    throw new EsmFallbackIndexRequired(`Resolve ${name}/${subpath} through its published export map`);
+  }
   // Exact-version URLs are immutable — this fetch MAY ride the persistent cache.
   const response = await retryFetch(unpkgFileUrl(name, version, subpath), { maxRetries: 5 });
   // Not strictly dead: the parent-forwarded immutable bridge can hand back a
   // non-ok Response with the status passed through (utils/fetch.ts).
   if (!response.ok) throw new Error(`HTTP ${response.status} fetching unpkg ${name}@${version}/${subpath}`);
   return response.text();
+};
+
+/** Fetch file names/sizes, not executable contents. RegistryFS then lazily reads
+ * reached files at this same exact version, using the normal resolver's extension,
+ * directory, JSON and package-alias rules rather than guessing sibling suffixes. */
+export const nativeEsmFallbackPackageIndexLoader: EsmFallbackPackageIndexLoader = async (name, range) => {
+  const { version, packageJSON } = await resolveExactPackage(name, range);
+  const response = await retryFetch(`${unpkgFileUrl(name, version, '')}?meta`, { maxRetries: 5 });
+  if (!response.ok) throw new Error(`HTTP ${response.status} fetching unpkg file index for ${name}@${version}`);
+  const data = JSON.parse(await response.text());
+  if (data?.package !== name || data?.version !== version || data?.prefix !== '/' || !Array.isArray(data?.files)) {
+    throw new Error(`Invalid unpkg file index for ${name}@${version}`);
+  }
+  const files: Record<string, number> = Object.create(null);
+  let skipped = 0;
+  for (const file of data.files) {
+    if (typeof file?.path !== 'string' || !Number.isSafeInteger(file.size) || file.size < 0) {
+      throw new Error(`Invalid file entry in unpkg index for ${name}@${version}`);
+    }
+    if (
+      !file.path.startsWith('/') ||
+      file.path.endsWith('/') ||
+      normalize(file.path) !== file.path ||
+      AMBIGUOUS_PATH_CHARACTERS.test(file.path)
+    ) {
+      // An unrelated asset with an unrepresentable URL must not prevent valid
+      // JavaScript siblings from loading. Never publish the unsafe coordinate.
+      skipped += 1;
+      continue;
+    }
+    files[file.path.slice(1)] = file.size;
+  }
+  if (skipped) logger.warn(`Ignored ${skipped} unrepresentable file path(s) in fallback index for ${name}@${version}`);
+  return { version, files, packageJSON };
 };
