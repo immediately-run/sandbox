@@ -591,7 +591,11 @@ const selfTest = () => {
       // NAMES the handler reads — see the R3-274a audit: "no declared inbound
       // types" is itself one of the divergence findings, and R3-274b's descriptors
       // are what finally give every inbound name a type to change.
-      patchOf('theme/themeState.ts', '  theme: HostTheme;', '  theme?: HostTheme;'),
+      patchOf(
+        'theme/themeState.ts',
+        '  type: typeof THEME_MESSAGE;\n  theme: HostTheme;',
+        '  type: typeof THEME_MESSAGE;\n  theme?: HostTheme;',
+      ),
     ],
     [
       'a payload field TYPE change (name unchanged)',
