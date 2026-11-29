@@ -43,7 +43,7 @@ import { WorkerMessageBus } from '../utils/WorkerMessageBus';
 import { NamedPromiseQueue } from '../utils/NamedPromiseQueue';
 import { nullthrows } from '../utils/nullthrows';
 import { ModuleRegistry } from './module-registry';
-import { esmFallbackSubpathPath, parseBareSubpath } from './module-registry/esm-fallback';
+import { esmFallbackSubpathPath, parseBareSubpath, relativeFallbackPackage } from './module-registry/esm-fallback';
 import { resolveFromCdnLayout } from './module-registry/cdnLayoutResolve';
 import { LocksetSection, locksetEchoContextFor, validateLockset } from './module-registry/lockset';
 import { collectLocalEntrySideEffects } from './sideEffectImports';
@@ -471,6 +471,10 @@ export class Bundler {
       readable: new RegistryFS(this.moduleRegistry, this.registryFetcher),
       writable: { backend: InMemory, label: 'node_modules-writable' },
     });
+    // Lazy immutable package reads must not copy files into the CoW merely to
+    // update atime. Concurrent readers otherwise race in ZenFS copyForWrite
+    // (EEXIST), and a read-up manifest can outlive a registry metadata update.
+    nodeModulesFs.attributes.set('no_atime');
     await this.materializeMountPoint('/node_modules');
     mount('/node_modules', nodeModulesFs);
 
@@ -755,6 +759,16 @@ export class Bundler {
     }
   }
 
+  /** A fallback package's formerly unknown files became visible atomically. */
+  invalidatePackageFileIndex(name: string, files: readonly string[]): void {
+    // Newly visible nested package.json files can introduce aliases, so both
+    // successful resolutions and cached absent package configs must be retried.
+    this.resolutionCache.clear();
+    this.resolverCache.clear();
+    this.cdnLayoutEligibility.delete(name);
+    for (const file of files) this.fs.dropCachesFor(esmFallbackSubpathPath(name, file));
+  }
+
   async resolveAsync(
     specifier: string,
     filename: string,
@@ -776,7 +790,16 @@ export class Bundler {
     // cached as a permanent failure.
     const key = `${dirname(filename)}\0${specifier}\0${extensions.join(',')}`;
     const cached = this.resolutionCache.get(key);
-    if (cached) return cached;
+    if (cached) {
+      try {
+        return await cached;
+      } catch {
+        // A concurrent raw resolution can miss before its owner hydrates a
+        // fallback. This caller must run the recovery hooks too, not leak that
+        // intermediate rejection past the registry's shared metadata wait.
+        if (this.resolutionCache.get(key) === cached) this.resolutionCache.delete(key);
+      }
+    }
     // R3-49d: resolve relative imports inside precompiled node_modules packages
     // directly from the CDN module layout, skipping the resolution algorithm
     // entirely. Null = the fast path can't/shouldn't handle it → fall through to
@@ -814,14 +837,18 @@ export class Bundler {
       // recorded error when evaluated; a subpath of it (`csv-parse/sync`) lands on that stub.
       const deferred = this.moduleRegistry.deferredFailurePath(specifier);
       if (deferred !== null) return deferred;
-      // R3-820 — an esm.sh-fallback package's DEEP SUBPATH import (e.g.
-      // `sql.js/dist/sql-asm.js`) fails here because the fallback synthesis
-      // registers only the package root: the file map has no subpath file for
-      // the resolver to find. Materialize the subpath once (raw tarball file
-      // from unpkg, the same bytes the primary CDN would have served), then
-      // retry the resolution — the recursion flag makes this fire at most once
-      // per call so a subpath that STILL fails keeps its original error.
+      // Fallback packages initially expose only their synthesized root and
+      // individually requested subpaths. A missing relative dependency hydrates
+      // that same package's file index; a bare subpath materializes its file.
+      // Retry once, retaining the original error when the target is still absent.
       if (!retriedEsmFallbackSubpath) {
+        if (await this.moduleRegistry.ensureFallbackDeclaredDependency(specifier, filename)) {
+          return await this.resolveAsync(specifier, filename, extensions, true);
+        }
+        const relativePackage = relativeFallbackPackage(specifier, filename);
+        if (relativePackage && (await this.moduleRegistry.ensureEsmFallbackPackageIndex(relativePackage))) {
+          return await this.resolveAsync(specifier, filename, extensions, true);
+        }
         const bareSubpath = parseBareSubpath(specifier);
         if (
           bareSubpath !== null &&
@@ -834,6 +861,9 @@ export class Bundler {
           // registry-backed mount, which now carries the file. The path is the
           // SAME symbol the registry materialized at, by construction.
           this.fs.dropCachesFor(esmFallbackSubpathPath(bareSubpath.name, bareSubpath.subpath));
+          return await this.resolveAsync(specifier, filename, extensions, true);
+        }
+        if (bareSubpath && (await this.moduleRegistry.ensureEsmFallbackPackageIndex(bareSubpath.name))) {
           return await this.resolveAsync(specifier, filename, extensions, true);
         }
       }

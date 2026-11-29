@@ -73,6 +73,30 @@ describe('RegistryFS (direct backend)', () => {
   });
 
   describe('read', () => {
+    it('reads updated inlined package metadata and its new byte size immediately', async () => {
+      const { registry, fetcher } = fixture();
+      const regfs = new RegistryFS(registry, fetcher as unknown as RegistryFileFetcher);
+      await readAll(regfs, '/react/package.json');
+      const updated = '{"name":"react","exports":{"./extra":"./extra.js"}}';
+      registry.modules.get('react')!.files['package.json'] = inlined(updated);
+      expect((await regfs.stat('/react/package.json')).size).toBe(Buffer.byteLength(updated));
+      expect(await readAll(regfs, '/react/package.json')).toBe(updated);
+      expect(fetcher).not.toHaveBeenCalled();
+    });
+
+    it('does not reuse a fetched numeric entry after it becomes inlined', async () => {
+      const { registry, fetcher } = fixture();
+      const module = registry.modules.get('react')!;
+      module.files['cjs/react.production.js'] = Buffer.byteLength('FETCHED CONTENT');
+      const regfs = new RegistryFS(registry, fetcher as unknown as RegistryFileFetcher);
+      expect(await readAll(regfs, '/react/cjs/react.production.js')).toBe('FETCHED CONTENT');
+      const updated = 'module.exports = "new inlined content, longer than before";';
+      module.files['cjs/react.production.js'] = inlined(updated);
+      expect((await regfs.stat('/react/cjs/react.production.js')).size).toBe(Buffer.byteLength(updated));
+      expect(await readAll(regfs, '/react/cjs/react.production.js')).toBe(updated);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    });
+
     it('returns inlined content without fetching', async () => {
       const { registry, fetcher } = fixture();
       const regfs = new RegistryFS(registry, fetcher as unknown as RegistryFileFetcher);
