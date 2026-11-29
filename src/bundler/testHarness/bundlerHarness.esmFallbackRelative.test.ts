@@ -9,7 +9,6 @@ import { ModuleNotFoundError } from '../../errors/ModuleNotFound';
 import { fetchManifest, fetchModule } from '../module-registry/module-cdn';
 import type { EsmFallbackPackageIndex } from '../module-registry/esm-fallback';
 import { EsmFallbackIndexRequired } from '../module-registry/esm-fallback';
-import * as logger from '../../utils/logger';
 
 jest.mock('../module-registry/module-cdn', () => ({
   ...jest.requireActual('../module-registry/module-cdn'),
@@ -205,7 +204,7 @@ it('a named export miss hydrates its canonical target and keeps the synthesized 
     files: { 'dist/named.cjs': Buffer.byteLength(code) },
   }));
   registry.setEsmFallbackPackageIndexLoader(loader);
-  const warning = jest.spyOn(logger, 'warn');
+  const warning = jest.spyOn(console, 'warn');
   let target: string;
   try {
     target = await h.bundler.resolveAsync('named-export-fixture/answer', underAppRoot('/src/main.ts'));
