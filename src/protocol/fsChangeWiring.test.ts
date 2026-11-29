@@ -26,6 +26,19 @@ const fsChangeBranch = (): string => {
 };
 
 describe('the fs-change handler consults the admission gate', () => {
+  it('connects mount batches to the tested refresh handler and real bundler scheduler', () => {
+    const branch = fsChangeBranch();
+    const end = branch.indexOf('// The parent observed');
+    expect(end).toBeGreaterThan(-1);
+    const mount = branch.slice(0, end);
+    expect(mount).toMatch(/applyMountChange\(message\.mount,\s*\{/);
+    expect(mount).toMatch(/emit: \(path, changes\) => mountWatchRelay\.emit\(path, changes\)/);
+    expect(mount).toMatch(/getModule: \(path\) => this\.bundler\.getModule\(path\)/);
+    expect(mount).toMatch(/markFilesChanged: \(paths\) => this\.bundler\.markFilesChanged\(paths\)/);
+    expect(mount).toMatch(/scheduleCompile: \(\) => this\.compileDebouncer\.debounce\(\(\) => this\.runCompile\(\)\)/);
+    expect(mount).not.toMatch(/fsChangeGate\.admit/);
+  });
+
   it('gates on `fsChangeGate.admit` and returns when it refuses', () => {
     // The negation + early return, not merely a mention: a call whose result is
     // discarded is the precise shape the review injected.
