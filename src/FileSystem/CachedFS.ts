@@ -219,7 +219,7 @@ export class CachedFS {
     }
 
     if (this.isFileCache.get(path) === false) {
-      throw new Error(`File ${path} not found`);
+      throw Object.assign(new Error(`File ${path} not found`), { code: 'ENOENT' });
     }
 
     // Share one underlying read across concurrent callers for the same path.
@@ -299,7 +299,7 @@ export function withLeadingSlash(path: string): string {
 }
 
 /** True for a genuine filesystem "not found" (vs a transient/unexpected error). */
-function isNotFoundError(err: unknown): boolean {
+export function isNotFoundError(err: unknown): boolean {
   const code = (err as { code?: unknown } | null)?.code;
   return code === 'ENOENT' || code === 'ENOTDIR';
 }
