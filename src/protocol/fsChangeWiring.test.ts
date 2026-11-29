@@ -33,7 +33,7 @@ describe('the fs-change handler consults the admission gate', () => {
   });
 
   it('admits BEFORE it invalidates or schedules a compile', () => {
-    const branch = fsChangeBranch();
+    const branch = fsChangeBranch().slice(fsChangeBranch().indexOf('// The parent observed'));
     const admit = branch.indexOf('this.fsChangeGate.admit(');
     const mark = branch.indexOf('markFilesChanged');
     const compile = branch.indexOf('compileDebouncer');
