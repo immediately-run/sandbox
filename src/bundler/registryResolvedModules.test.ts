@@ -432,4 +432,43 @@ describe('fetchVendoredModule — the single-file bundle', () => {
   it('does not read a file name off the prototype chain', () => {
     expect(unpackSelfHostBundle(bundleOf({}), ['toString'])).toBeNull();
   });
+
+  // R3-1440 (PRETRANSPILED_ARTIFACTS_SPEC §4.5): the app's cache zip may carry the bytes.
+  // Same transport rules as the network bundle; zero requests when it is whole.
+  describe('the zip-carried copy', () => {
+    it('is preferred: zero requests, and the source says zip', async () => {
+      const { fetchSource, calls } = makeFetch(new Error('must not be fetched'));
+      const source: { from: 'zip' | 'network' } = { from: 'network' };
+      const vendored = await fetchVendoredModule('@immediately-run/sdk', base, fetchSource, pin, undefined, {
+        zipBundle: async () => bundleOf(files),
+        source,
+      });
+      expect(calls).toEqual([]);
+      expect(source.from).toBe('zip');
+      expect(vendored.find((v) => v.path.endsWith('/index.js'))?.content).toBe(files['index.js']);
+    });
+
+    it.each<[string, () => Promise<string | null>]>([
+      ['the zip carries no copy', async () => null],
+      ['reading it throws', async () => Promise.reject(new Error('EIO'))],
+      ['it lacks a pinned file', async () => bundleOf({ 'index.js': files['index.js'] })],
+    ])('falls through to the network when %s', async (_name, zipBundle) => {
+      const { fetchSource, calls } = makeFetch(bundleOf(files));
+      const source: { from: 'zip' | 'network' } = { from: 'network' };
+      await fetchVendoredModule('@immediately-run/sdk', base, fetchSource, pin, undefined, { zipBundle, source });
+      expect(calls).toEqual([[`${base}/${SELFHOST_BUNDLE_FILE}`, 'sha384-BUNDLE']]);
+      expect(source.from).toBe('network');
+    });
+
+    it('is never read without a host pin', async () => {
+      const zipBundle = jest.fn(async () => bundleOf(files));
+      const fetchSource = async (url: string) => {
+        const rel = url.slice(base.length + 1);
+        if (rel in files) return files[rel];
+        throw new Error(`404 ${url}`);
+      };
+      await fetchVendoredModule('@immediately-run/sdk', base, fetchSource, undefined, undefined, { zipBundle });
+      expect(zipBundle).not.toHaveBeenCalled();
+    });
+  });
 });

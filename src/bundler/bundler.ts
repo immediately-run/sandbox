@@ -16,6 +16,8 @@ import { APP_ROOT, MANIFEST_SIDECAR_PATH, underAppRoot } from '../fsLayout';
 import { browserExcludedPackages, isTransformable, rootRuntimeDependencies } from '@immediately-run/transpiler';
 import { ArtifactStore, type MdxMetadataAdditive, type SeedResult } from './artifacts/artifactStore';
 import { formatStampMismatch } from './artifacts/artifactIndex';
+import { SELFHOST_INDEX_PATH } from '@immediately-run/platform-constants';
+import { parseSelfHostIndex, selfHostEntry, type SelfHostIndex } from './artifacts/selfHostIndex';
 import { getEmbeddedToolchain } from './artifacts/embeddedToolchain';
 import { BundlerStatus } from '../protocol/message-types';
 import { ResolverCache, resolveAsync } from '../resolver/resolver';
@@ -256,6 +258,17 @@ export class Bundler {
   fs: CachedFS;
   /** Pre-transpiled artifact seeding/consult/write-through (§5.1, §5.3). */
   artifactStore: ArtifactStore;
+  // R3-1440 (PRETRANSPILED_ARTIFACTS_SPEC §4.5): each self-hosted module vendored this boot,
+  // with the host-pinned hash of every module file it verified and where its bytes came from.
+  // `seedArtifacts` seeds the zip-carried compile only against these pins.
+  private selfHostVendored: {
+    name: string;
+    version: string;
+    pins: Map<string, string>;
+    from: 'zip' | 'network';
+  }[] = [];
+  // The app zip's `selfhost/index.json`, read once per boot (`undefined` = not read yet).
+  private selfHostIndexCache: SelfHostIndex | null | undefined;
   moduleRegistry: ModuleRegistry;
 
   parsedPackageJSON: IPackageJSON | null = null;
@@ -982,6 +995,7 @@ export class Bundler {
           `nested artifact root owns (${notOwned.join(', ')}); the innermost root's own index governs them.`,
       );
     }
+    await this.seedSelfHostArtifacts(ctx);
     await this.adoptSeededModules();
     // The frontmatter sidecars of the roots that registered since boot, in the one place
     // that already means "every declared root has registered" (MDX_FROM_MOUNT_SPEC §3).
@@ -1027,6 +1041,47 @@ export class Bundler {
       const seeded = new Module(path, hit.content, true, this);
       this.modules.set(path, seeded);
       await Promise.all(hit.deps.map((dep) => seeded.addDependency(dep)));
+    }
+  }
+
+  /** The app zip's `selfhost/index.json` (§4.5), parsed once per boot; `null` when the zip
+   *  carries none or it does not parse. Only the APP zip is read: a library root's zip never
+   *  supplies a self-hosted module. */
+  private async readSelfHostIndex(): Promise<SelfHostIndex | null> {
+    if (this.selfHostIndexCache !== undefined) return this.selfHostIndexCache;
+    let index: SelfHostIndex | null = null;
+    try {
+      index = parseSelfHostIndex(JSON.parse(await this.fs.readFileAsync(`${APP_ROOT}/${SELFHOST_INDEX_PATH}`)));
+    } catch {
+      index = null;
+    }
+    this.selfHostIndexCache = index;
+    return index;
+  }
+
+  /** The zip-carried `bundle.json` for exactly `name@version`, or `null`. */
+  private async readSelfHostBundle(name: string, version: string): Promise<string | null> {
+    const index = await this.readSelfHostIndex();
+    const entry = index ? selfHostEntry(index, name, version) : null;
+    return entry ? this.fs.readFileAsync(`${APP_ROOT}/${entry.bundle}`) : null;
+  }
+
+  /**
+   * Seed the zip-carried compile of each self-hosted module vendored this boot (§4.5), then
+   * say once per module where its bytes came from and how many compiles were seeded. Runs
+   * once per boot: the vendoring list is drained.
+   */
+  private async seedSelfHostArtifacts(ctx: { writableLayer: ReadonlySet<string> }): Promise<void> {
+    const vendored = this.selfHostVendored.splice(0);
+    if (vendored.length === 0) return;
+    const index = await this.readSelfHostIndex();
+    for (const v of vendored) {
+      const outcome = await this.artifactStore.seedSelfHost(index, v, ctx);
+      // eslint-disable-next-line no-console
+      console.info(
+        `[ir-artifacts] selfhost ${v.name}@${v.version}: bytes from ${v.from}, seeded ${outcome.seeded}/${v.pins.size}` +
+          (outcome.reason ? ` (${outcome.reason})` : ''),
+      );
     }
   }
 
@@ -1171,16 +1226,21 @@ export class Bundler {
    */
   private async vendorModuleFrom(
     moduleName: string,
+    version: string,
     baseUrl: string,
     expectedHashes?: FileHashes,
     timing?: VendorTiming,
   ): Promise<void> {
+    // §4.5: the app's cache zip may carry exactly this version's bytes. Read only when the
+    // host pinned the version (`fetchVendoredModule` never calls the reader otherwise).
+    const source: { from: 'zip' | 'network' } = { from: 'network' };
     const vendored = await fetchVendoredModule(
       moduleName,
       baseUrl,
       (url, integrity) => this.fetchSource(url, integrity),
       expectedHashes,
       timing,
+      { zipBundle: () => this.readSelfHostBundle(moduleName, version), source },
     );
     // SDK_PACKAGING_SPEC §5.2: when the host pinned hashes for this version,
     // verify the fetched bytes BEFORE writing/registering anything — fail the
@@ -1215,6 +1275,17 @@ export class Bundler {
       if (isModule) {
         this.modules.set(path, new Module(path, content, false, this));
       }
+    }
+    // Only pinned, VERIFIED bytes can anchor a zip-carried compile: with no host pin there
+    // is nothing to bind `srcIntegrity` to, and those files compile live as before.
+    if (expectedHashes) {
+      const prefix = `/node_modules/${moduleName}/`;
+      const pins = new Map<string, string>();
+      for (const { path, isModule } of vendored) {
+        const rel = path.slice(prefix.length);
+        if (isModule && typeof expectedHashes[rel] === 'string') pins.set(rel, expectedHashes[rel]);
+      }
+      this.selfHostVendored.push({ name: moduleName, version, pins, from: source.from });
     }
     if (timing) {
       timing.verifyMs += tWrite0 - tVerify0;
@@ -1673,6 +1744,7 @@ export class Bundler {
       }
       await this.vendorModuleFrom(
         moduleName,
+        version,
         baseUrl,
         decision.action === 'verify' ? decision.hashes : undefined,
         timing,
