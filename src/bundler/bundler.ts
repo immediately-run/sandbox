@@ -266,9 +266,11 @@ export class Bundler {
     version: string;
     pins: Map<string, string>;
     from: 'zip' | 'network';
+    /** Why the zip copy was not used, when the bytes came from the network. */
+    zipMiss?: string;
   }[] = [];
   // The app zip's `selfhost/index.json`, read once per boot (`undefined` = not read yet).
-  private selfHostIndexCache: SelfHostIndex | null | undefined;
+  private selfHostIndexCache: { index: SelfHostIndex; miss?: undefined } | { index: null; miss: string } | undefined;
   moduleRegistry: ModuleRegistry;
 
   parsedPackageJSON: IPackageJSON | null = null;
@@ -995,7 +997,10 @@ export class Bundler {
           `nested artifact root owns (${notOwned.join(', ')}); the innermost root's own index governs them.`,
       );
     }
-    await this.seedSelfHostArtifacts(ctx);
+    // §4.5: the self-host compiles are seeded only once the app root's own section was
+    // accepted. A section rejected for a security reason means this session's artifact
+    // inputs are not the zip's, and the SDK's compiles ride that same zip.
+    await this.seedSelfHostArtifacts(ctx, result.securityReject);
     await this.adoptSeededModules();
     // The frontmatter sidecars of the roots that registered since boot, in the one place
     // that already means "every declared root has registered" (MDX_FROM_MOUNT_SPEC §3).
@@ -1044,26 +1049,50 @@ export class Bundler {
     }
   }
 
-  /** The app zip's `selfhost/index.json` (§4.5), parsed once per boot; `null` when the zip
-   *  carries none or it does not parse. Only the APP zip is read: a library root's zip never
-   *  supplies a self-hosted module. */
-  private async readSelfHostIndex(): Promise<SelfHostIndex | null> {
+  /** The app zip's `selfhost/index.json` (§4.5), parsed once per boot, or the reason there
+   *  is none to use. Only the APP zip is read: a library root's zip never supplies a
+   *  self-hosted module. A copy in the writable layer is not the zip's (§5.1): it is never
+   *  read, so a planted index cannot steer the boot. */
+  private async readSelfHostIndex(): Promise<
+    { index: SelfHostIndex; miss?: undefined } | { index: null; miss: string }
+  > {
     if (this.selfHostIndexCache !== undefined) return this.selfHostIndexCache;
-    let index: SelfHostIndex | null = null;
-    try {
-      index = parseSelfHostIndex(JSON.parse(await this.fs.readFileAsync(`${APP_ROOT}/${SELFHOST_INDEX_PATH}`)));
-    } catch {
-      index = null;
-    }
-    this.selfHostIndexCache = index;
-    return index;
+    const read = async (): Promise<{ index: SelfHostIndex } | { index: null; miss: string }> => {
+      if (this.dirtyPaths.has(`/${SELFHOST_INDEX_PATH}`)) return { index: null, miss: 'writable-layer selfhost index' };
+      let raw: string;
+      try {
+        raw = await this.fs.readFileAsync(`${APP_ROOT}/${SELFHOST_INDEX_PATH}`);
+      } catch {
+        return { index: null, miss: 'the zip carries no selfhost index' };
+      }
+      let parsed: SelfHostIndex | null;
+      try {
+        parsed = parseSelfHostIndex(JSON.parse(raw));
+      } catch (e) {
+        return { index: null, miss: `the selfhost index is not JSON (${(e as Error).message})` };
+      }
+      return parsed
+        ? { index: parsed }
+        : { index: null, miss: 'the selfhost index has an unknown schema or toolchain block' };
+    };
+    this.selfHostIndexCache = await read();
+    return this.selfHostIndexCache;
   }
 
-  /** The zip-carried `bundle.json` for exactly `name@version`, or `null`. */
-  private async readSelfHostBundle(name: string, version: string): Promise<string | null> {
-    const index = await this.readSelfHostIndex();
-    const entry = index ? selfHostEntry(index, name, version) : null;
-    return entry ? this.fs.readFileAsync(`${APP_ROOT}/${entry.bundle}`) : null;
+  /** The zip-carried `bundle.json` for exactly `name@version`, or why there is none to use.
+   *  Like the index, a bundle in the writable layer is never read: its bytes would fail the
+   *  pin closed (§5.2) on every later boot, where the zip's own never could. */
+  private async readSelfHostBundle(name: string, version: string): Promise<{ raw: string } | { miss: string }> {
+    const { index, miss } = await this.readSelfHostIndex();
+    if (index === null) return { miss };
+    const entry = selfHostEntry(index, name, version);
+    if (entry === null) return { miss: `the zip carries no ${name}@${version}` };
+    if (this.dirtyPaths.has(`/${entry.bundle}`)) return { miss: 'writable-layer selfhost bundle' };
+    try {
+      return { raw: await this.fs.readFileAsync(`${APP_ROOT}/${entry.bundle}`) };
+    } catch (e) {
+      return { miss: `the selfhost bundle is unreadable (${(e as Error).message})` };
+    }
   }
 
   /**
@@ -1071,15 +1100,23 @@ export class Bundler {
    * say once per module where its bytes came from and how many compiles were seeded. Runs
    * once per boot: the vendoring list is drained.
    */
-  private async seedSelfHostArtifacts(ctx: { writableLayer: ReadonlySet<string> }): Promise<void> {
+  private async seedSelfHostArtifacts(
+    ctx: { writableLayer: ReadonlySet<string> },
+    appRootRejected?: string,
+  ): Promise<void> {
     const vendored = this.selfHostVendored.splice(0);
     if (vendored.length === 0) return;
-    const index = await this.readSelfHostIndex();
+    const { index, miss } = await this.readSelfHostIndex();
     for (const v of vendored) {
-      const outcome = await this.artifactStore.seedSelfHost(index, v, ctx);
+      const outcome = appRootRejected
+        ? { seeded: 0, reason: `app artifacts rejected (${appRootRejected})` }
+        : index === null
+        ? { seeded: 0, reason: miss }
+        : await this.artifactStore.seedSelfHost(index, v, ctx);
+      const bytes = v.from === 'zip' ? 'zip' : `network${v.zipMiss ? ` [zip: ${v.zipMiss}]` : ''}`;
       // eslint-disable-next-line no-console
       console.info(
-        `[ir-artifacts] selfhost ${v.name}@${v.version}: bytes from ${v.from}, seeded ${outcome.seeded}/${v.pins.size}` +
+        `[ir-artifacts] selfhost ${v.name}@${v.version}: bytes from ${bytes}, seeded ${outcome.seeded}/${v.pins.size}` +
           (outcome.reason ? ` (${outcome.reason})` : ''),
       );
     }
@@ -1233,7 +1270,7 @@ export class Bundler {
   ): Promise<void> {
     // §4.5: the app's cache zip may carry exactly this version's bytes. Read only when the
     // host pinned the version (`fetchVendoredModule` never calls the reader otherwise).
-    const source: { from: 'zip' | 'network' } = { from: 'network' };
+    const source: { from: 'zip' | 'network'; miss?: string } = { from: 'network' };
     const vendored = await fetchVendoredModule(
       moduleName,
       baseUrl,
@@ -1285,7 +1322,7 @@ export class Bundler {
         const rel = path.slice(prefix.length);
         if (isModule && typeof expectedHashes[rel] === 'string') pins.set(rel, expectedHashes[rel]);
       }
-      this.selfHostVendored.push({ name: moduleName, version, pins, from: source.from });
+      this.selfHostVendored.push({ name: moduleName, version, pins, from: source.from, zipMiss: source.miss });
     }
     if (timing) {
       timing.verifyMs += tWrite0 - tVerify0;

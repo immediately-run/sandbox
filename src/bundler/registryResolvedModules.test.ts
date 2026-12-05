@@ -440,7 +440,7 @@ describe('fetchVendoredModule — the single-file bundle', () => {
       const { fetchSource, calls } = makeFetch(new Error('must not be fetched'));
       const source: { from: 'zip' | 'network' } = { from: 'network' };
       const vendored = await fetchVendoredModule('@immediately-run/sdk', base, fetchSource, pin, undefined, {
-        zipBundle: async () => bundleOf(files),
+        zipBundle: async () => ({ raw: bundleOf(files) }),
         source,
       });
       expect(calls).toEqual([]);
@@ -448,20 +448,24 @@ describe('fetchVendoredModule — the single-file bundle', () => {
       expect(vendored.find((v) => v.path.endsWith('/index.js'))?.content).toBe(files['index.js']);
     });
 
-    it.each<[string, () => Promise<string | null>]>([
-      ['the zip carries no copy', async () => null],
-      ['reading it throws', async () => Promise.reject(new Error('EIO'))],
-      ['it lacks a pinned file', async () => bundleOf({ 'index.js': files['index.js'] })],
-    ])('falls through to the network when %s', async (_name, zipBundle) => {
+    it.each<[string, () => Promise<{ raw: string } | { miss: string }>, string]>([
+      ['the zip carries no copy', async () => ({ miss: 'the zip carries no x' }), 'the zip carries no x'],
+      ['reading it throws', async () => Promise.reject(new Error('EIO')), 'the zip read failed (EIO)'],
+      [
+        'it lacks a pinned file',
+        async () => ({ raw: bundleOf({ 'index.js': files['index.js'] }) }),
+        'the zip bundle does not parse or lacks a pinned file',
+      ],
+    ])('falls through to the network when %s, and says why', async (_name, zipBundle, miss) => {
       const { fetchSource, calls } = makeFetch(bundleOf(files));
-      const source: { from: 'zip' | 'network' } = { from: 'network' };
+      const source: { from: 'zip' | 'network'; miss?: string } = { from: 'network' };
       await fetchVendoredModule('@immediately-run/sdk', base, fetchSource, pin, undefined, { zipBundle, source });
       expect(calls).toEqual([[`${base}/${SELFHOST_BUNDLE_FILE}`, 'sha384-BUNDLE']]);
-      expect(source.from).toBe('network');
+      expect(source).toEqual({ from: 'network', miss });
     });
 
     it('is never read without a host pin', async () => {
-      const zipBundle = jest.fn(async () => bundleOf(files));
+      const zipBundle = jest.fn(async () => ({ raw: bundleOf(files) }));
       const fetchSource = async (url: string) => {
         const rel = url.slice(base.length + 1);
         if (rel in files) return files[rel];

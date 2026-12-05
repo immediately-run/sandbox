@@ -228,10 +228,13 @@ export async function fetchVendoredModule(
   /** Boot-profiling sink (optional); accumulates manifest- vs files-fetch ms. */
   timing?: VendorTiming,
   /** The zip-carried copy (PRETRANSPILED_ARTIFACTS_SPEC §4.5, R3-1440). `zipBundle` reads
-   *  the app zip's `bundle.json` for this exact version, or returns `null` when the zip
-   *  carries none; it is consulted only on the host-pinned path. `source.from` reports where
-   *  the bytes came from, for the boot log. */
-  zip?: { zipBundle: () => Promise<string | null>; source?: { from: 'zip' | 'network' } },
+   *  the app zip's `bundle.json` for this exact version, or says why there is none to use;
+   *  it is consulted only on the host-pinned path. `source.from` reports where the bytes
+   *  came from and `source.miss` why the zip copy was not used, for the boot log. */
+  zip?: {
+    zipBundle: () => Promise<{ raw: string } | { miss: string }>;
+    source?: { from: 'zip' | 'network'; miss?: string };
+  },
 ): Promise<VendoredFile[]> {
   const toVendored = (rel: string, content: string): VendoredFile => ({
     path: `/node_modules/${moduleName}/${rel}`,
@@ -269,13 +272,22 @@ export async function fetchVendoredModule(
     // against the host pin downstream, and a zip copy that is absent, unreadable, or short
     // of a pinned file falls through to the network rather than failing the boot.
     if (zip) {
+      let miss: string | undefined;
       try {
-        const raw = await zip.zipBundle();
-        contents = raw === null ? null : unpackSelfHostBundle(raw, rels);
-      } catch {
-        contents = null;
+        const read = await zip.zipBundle();
+        if ('miss' in read) {
+          miss = read.miss;
+        } else {
+          contents = unpackSelfHostBundle(read.raw, rels);
+          if (contents === null) miss = 'the zip bundle does not parse or lacks a pinned file';
+        }
+      } catch (e) {
+        miss = `the zip read failed (${(e as Error).message})`;
       }
-      if (contents !== null && zip.source) zip.source.from = 'zip';
+      if (zip.source) {
+        if (contents !== null) zip.source.from = 'zip';
+        else zip.source.miss = miss;
+      }
     }
     // ONE request when the version ships a bundle (see SELFHOST_BUNDLE_FILE). Any
     // failure here — the fetch, the shape, a file it does not carry — falls through to

@@ -211,6 +211,8 @@ export class ArtifactStore {
   // Roots already seeded, so a second `seed()` (a post-boot library registration) only
   // does the new ones.
   private seededRoots = new Set<string>();
+  /** The roots `seedSelfHost` registered (§4.5): spot-verify samples them as their own stratum. */
+  private selfHostRoots = new Set<string>();
   // The same guard for the frontmatter sidecar. It is a SEPARATE set because the two seeds
   // run at different moments: the app root's metadata is read at boot (it decides whether the
   // tree is live-walked), while a root registered later is metadata-seeded alongside its
@@ -424,6 +426,7 @@ export class ArtifactStore {
 
     const root = `/node_modules/${vendored.name}`;
     this.addRoot(root);
+    this.selfHostRoots.add(root);
     // The module's own subtree has no `.immediately.run/artifacts/` of its own; mark it seeded
     // so a later `seed()` pass does not go looking for one.
     this.seededRoots.add(root);
@@ -772,8 +775,19 @@ export class ArtifactStore {
       frontmatterOf?: (appModulePath: string) => Record<string, any> | undefined;
     },
   ): Promise<SpotVerifyResult> {
-    const universe = [...this.consumed];
-    const sample = sampleWithoutReplacement(universe, Math.min(k, universe.length));
+    // The self-host compiles (§4.5) are their own stratum: K from them on top of K from
+    // everything else. Pooled, the SDK's ~100 seeds would dilute the draw over the app's own
+    // artifacts roughly fiftyfold, and those are the bytes a forged zip most wants served.
+    const selfHost: string[] = [];
+    const rest: string[] = [];
+    for (const path of this.consumed) {
+      const root = this.rootFor(path);
+      (root !== null && this.selfHostRoots.has(root) ? selfHost : rest).push(path);
+    }
+    const sample = [
+      ...sampleWithoutReplacement(rest, Math.min(k, rest.length)),
+      ...sampleWithoutReplacement(selfHost, Math.min(k, selfHost.length)),
+    ];
     for (const appModulePath of sample) {
       let source: string;
       let consumedArtifact: string;
