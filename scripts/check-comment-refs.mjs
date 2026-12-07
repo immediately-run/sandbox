@@ -36,6 +36,7 @@ await checkCommentRefs({
     'dist/sql-asm.js': 'a path inside an npm package (its published layout), not a file of this repo',
     'dist/sql-wasm.js': 'a path inside an npm package (its published layout), not a file of this repo',
     emitArtifacts: 'a function in immediately-run-cli, cited cross-repo',
+    emitSelfHost: 'a function in immediately-run-cli (src/selfhost.ts), cited cross-repo',
     'entries/one.mdx': 'a fixture path a test builds in memory, not a file of this repo',
     ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING_FLAG: 'a Node.js error code, named in prose (library or platform)',
     filesMetadata: 'a name defined in immediately-run-sdk, cited cross-repo',
@@ -82,6 +83,8 @@ await checkCommentRefs({
     SandpackProvider: 'a sandpack-react component site-main renders, cited cross-repo',
     'scripts/gen-sdk-versions.mjs': 'history: the retired SDK-version generator (R3-274d), cited as such',
     SELF_HOSTED_MODULES: 'a name defined in @immediately-run/transpiler, cited cross-repo',
+    'selfhost/index.json':
+      "a path inside an app's cache zip (PRETRANSPILED_ARTIFACTS_SPEC §4.5), not a file of this repo",
     sendBeacon: 'navigator.sendBeacon, named in prose (library or platform)',
     setLocationURLIntoIFrame: 'a name defined in the immediately-run-sandpack fork (client/react), cited cross-repo',
     shareSpace: 'a name the comment says never existed',
@@ -101,6 +104,7 @@ await checkCommentRefs({
     'src/main.tsx': 'an app-repo path the bundler serves, not a file of this repo',
     'src/plain.ts': 'a fixture path a test builds in memory, not a file of this repo',
     'src/use.ts': 'an example path in prose (illustrates a path shape), not a file of this repo',
+    'src/util.ts': 'a fixture path a test builds in memory, not a file of this repo',
     toMatchInlineSnapshot: 'jest/vitest, named in prose (library or platform)',
     'transpiled/src/App.tsx.js':
       'an artifact path inside an app repo (PRETRANSPILED_ARTIFACTS_SPEC), not a file of this repo',

@@ -113,7 +113,7 @@
     "@babel/plugin-transform-explicit-resource-management": "7.29.15",
     "@immediately-run/prettier-config": "0.1.0",
     "@immediately-run/sdk": "^0.46.0",
-    "@immediately-run/verify-checks": "0.11.0",
+    "@immediately-run/verify-checks": "0.12.0",
     "@octokit/rest": "^18.12.0",
     "@swc-node/jest": "^1.4.3",
     "@types/jest": "^27.4.1",
