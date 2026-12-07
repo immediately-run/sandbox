@@ -15,7 +15,8 @@ const READ_ONLY_DIR = S_IFDIR | 0o555;
 // Files are always requested at an exact version (the registry resolves it), so
 // the responses are immutable and `retryFetch` serves them cache-first from the
 // persistent immutable cache — forwarded to the parent in the opaque-origin
-// iframe (PRETRANSPILED_ARTIFACTS_SPEC §3.5). Mirrors `NodeModuleFSLayer`.
+// iframe (PRETRANSPILED_ARTIFACTS_SPEC §3.5). It plays the part of the
+// retired layered union's node-modules layer (see the class comment below).
 registerImmutableUrlPrefix(UNPKG_ROOT);
 
 /** Default lazy fetch for a file the CDN bundle lists but does not inline. */
