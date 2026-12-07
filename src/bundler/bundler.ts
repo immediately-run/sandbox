@@ -16,6 +16,8 @@ import { APP_ROOT, MANIFEST_SIDECAR_PATH, underAppRoot } from '../fsLayout';
 import { browserExcludedPackages, isTransformable, rootRuntimeDependencies } from '@immediately-run/transpiler';
 import { ArtifactStore, type MdxMetadataAdditive, type SeedResult } from './artifacts/artifactStore';
 import { formatStampMismatch } from './artifacts/artifactIndex';
+import { SELFHOST_INDEX_PATH } from '@immediately-run/platform-constants';
+import { parseSelfHostIndex, selfHostEntry, type SelfHostIndex } from './artifacts/selfHostIndex';
 import { getEmbeddedToolchain } from './artifacts/embeddedToolchain';
 import { BundlerStatus } from '../protocol/message-types';
 import { ResolverCache, resolveAsync } from '../resolver/resolver';
@@ -43,7 +45,7 @@ import { WorkerMessageBus } from '../utils/WorkerMessageBus';
 import { NamedPromiseQueue } from '../utils/NamedPromiseQueue';
 import { nullthrows } from '../utils/nullthrows';
 import { ModuleRegistry } from './module-registry';
-import { esmFallbackSubpathPath, parseBareSubpath } from './module-registry/esm-fallback';
+import { esmFallbackSubpathPath, parseBareSubpath, relativeFallbackPackage } from './module-registry/esm-fallback';
 import { resolveFromCdnLayout } from './module-registry/cdnLayoutResolve';
 import { LocksetSection, locksetEchoContextFor, validateLockset } from './module-registry/lockset';
 import { collectLocalEntrySideEffects } from './sideEffectImports';
@@ -256,6 +258,19 @@ export class Bundler {
   fs: CachedFS;
   /** Pre-transpiled artifact seeding/consult/write-through (§5.1, §5.3). */
   artifactStore: ArtifactStore;
+  // R3-1440 (PRETRANSPILED_ARTIFACTS_SPEC §4.5): each self-hosted module vendored this boot,
+  // with the host-pinned hash of every module file it verified and where its bytes came from.
+  // `seedArtifacts` seeds the zip-carried compile only against these pins.
+  private selfHostVendored: {
+    name: string;
+    version: string;
+    pins: Map<string, string>;
+    from: 'zip' | 'network';
+    /** Why the zip copy was not used, when the bytes came from the network. */
+    zipMiss?: string;
+  }[] = [];
+  // The app zip's `selfhost/index.json`, read once per boot (`undefined` = not read yet).
+  private selfHostIndexCache: { index: SelfHostIndex; miss?: undefined } | { index: null; miss: string } | undefined;
   moduleRegistry: ModuleRegistry;
 
   parsedPackageJSON: IPackageJSON | null = null;
@@ -471,6 +486,10 @@ export class Bundler {
       readable: new RegistryFS(this.moduleRegistry, this.registryFetcher),
       writable: { backend: InMemory, label: 'node_modules-writable' },
     });
+    // Lazy immutable package reads must not copy files into the CoW merely to
+    // update atime. Concurrent readers otherwise race in ZenFS copyForWrite
+    // (EEXIST), and a read-up manifest can outlive a registry metadata update.
+    nodeModulesFs.attributes.set('no_atime');
     await this.materializeMountPoint('/node_modules');
     mount('/node_modules', nodeModulesFs);
 
@@ -755,6 +774,16 @@ export class Bundler {
     }
   }
 
+  /** A fallback package's formerly unknown files became visible atomically. */
+  invalidatePackageFileIndex(name: string, files: readonly string[]): void {
+    // Newly visible nested package.json files can introduce aliases, so both
+    // successful resolutions and cached absent package configs must be retried.
+    this.resolutionCache.clear();
+    this.resolverCache.clear();
+    this.cdnLayoutEligibility.delete(name);
+    for (const file of files) this.fs.dropCachesFor(esmFallbackSubpathPath(name, file));
+  }
+
   async resolveAsync(
     specifier: string,
     filename: string,
@@ -776,7 +805,16 @@ export class Bundler {
     // cached as a permanent failure.
     const key = `${dirname(filename)}\0${specifier}\0${extensions.join(',')}`;
     const cached = this.resolutionCache.get(key);
-    if (cached) return cached;
+    if (cached) {
+      try {
+        return await cached;
+      } catch {
+        // A concurrent raw resolution can miss before its owner hydrates a
+        // fallback. This caller must run the recovery hooks too, not leak that
+        // intermediate rejection past the registry's shared metadata wait.
+        if (this.resolutionCache.get(key) === cached) this.resolutionCache.delete(key);
+      }
+    }
     // R3-49d: resolve relative imports inside precompiled node_modules packages
     // directly from the CDN module layout, skipping the resolution algorithm
     // entirely. Null = the fast path can't/shouldn't handle it → fall through to
@@ -814,14 +852,18 @@ export class Bundler {
       // recorded error when evaluated; a subpath of it (`csv-parse/sync`) lands on that stub.
       const deferred = this.moduleRegistry.deferredFailurePath(specifier);
       if (deferred !== null) return deferred;
-      // R3-820 — an esm.sh-fallback package's DEEP SUBPATH import (e.g.
-      // `sql.js/dist/sql-asm.js`) fails here because the fallback synthesis
-      // registers only the package root: the file map has no subpath file for
-      // the resolver to find. Materialize the subpath once (raw tarball file
-      // from unpkg, the same bytes the primary CDN would have served), then
-      // retry the resolution — the recursion flag makes this fire at most once
-      // per call so a subpath that STILL fails keeps its original error.
+      // Fallback packages initially expose only their synthesized root and
+      // individually requested subpaths. A missing relative dependency hydrates
+      // that same package's file index; a bare subpath materializes its file.
+      // Retry once, retaining the original error when the target is still absent.
       if (!retriedEsmFallbackSubpath) {
+        if (await this.moduleRegistry.ensureFallbackDeclaredDependency(specifier, filename)) {
+          return await this.resolveAsync(specifier, filename, extensions, true);
+        }
+        const relativePackage = relativeFallbackPackage(specifier, filename);
+        if (relativePackage && (await this.moduleRegistry.ensureEsmFallbackPackageIndex(relativePackage))) {
+          return await this.resolveAsync(specifier, filename, extensions, true);
+        }
         const bareSubpath = parseBareSubpath(specifier);
         if (
           bareSubpath !== null &&
@@ -834,6 +876,9 @@ export class Bundler {
           // registry-backed mount, which now carries the file. The path is the
           // SAME symbol the registry materialized at, by construction.
           this.fs.dropCachesFor(esmFallbackSubpathPath(bareSubpath.name, bareSubpath.subpath));
+          return await this.resolveAsync(specifier, filename, extensions, true);
+        }
+        if (bareSubpath && (await this.moduleRegistry.ensureEsmFallbackPackageIndex(bareSubpath.name))) {
           return await this.resolveAsync(specifier, filename, extensions, true);
         }
       }
@@ -952,6 +997,10 @@ export class Bundler {
           `nested artifact root owns (${notOwned.join(', ')}); the innermost root's own index governs them.`,
       );
     }
+    // §4.5: the self-host compiles are seeded only once the app root's own section was
+    // accepted. A section rejected for a security reason means this session's artifact
+    // inputs are not the zip's, and the SDK's compiles ride that same zip.
+    await this.seedSelfHostArtifacts(ctx, result.securityReject);
     await this.adoptSeededModules();
     // The frontmatter sidecars of the roots that registered since boot, in the one place
     // that already means "every declared root has registered" (MDX_FROM_MOUNT_SPEC §3).
@@ -997,6 +1046,79 @@ export class Bundler {
       const seeded = new Module(path, hit.content, true, this);
       this.modules.set(path, seeded);
       await Promise.all(hit.deps.map((dep) => seeded.addDependency(dep)));
+    }
+  }
+
+  /** The app zip's `selfhost/index.json` (§4.5), parsed once per boot, or the reason there
+   *  is none to use. Only the APP zip is read: a library root's zip never supplies a
+   *  self-hosted module. A copy in the writable layer is not the zip's (§5.1): it is never
+   *  read, so a planted index cannot steer the boot. */
+  private async readSelfHostIndex(): Promise<
+    { index: SelfHostIndex; miss?: undefined } | { index: null; miss: string }
+  > {
+    if (this.selfHostIndexCache !== undefined) return this.selfHostIndexCache;
+    const read = async (): Promise<{ index: SelfHostIndex } | { index: null; miss: string }> => {
+      if (this.dirtyPaths.has(`/${SELFHOST_INDEX_PATH}`)) return { index: null, miss: 'writable-layer selfhost index' };
+      let raw: string;
+      try {
+        raw = await this.fs.readFileAsync(`${APP_ROOT}/${SELFHOST_INDEX_PATH}`);
+      } catch {
+        return { index: null, miss: 'the zip carries no selfhost index' };
+      }
+      let parsed: SelfHostIndex | null;
+      try {
+        parsed = parseSelfHostIndex(JSON.parse(raw));
+      } catch (e) {
+        return { index: null, miss: `the selfhost index is not JSON (${(e as Error).message})` };
+      }
+      return parsed
+        ? { index: parsed }
+        : { index: null, miss: 'the selfhost index has an unknown schema or toolchain block' };
+    };
+    this.selfHostIndexCache = await read();
+    return this.selfHostIndexCache;
+  }
+
+  /** The zip-carried `bundle.json` for exactly `name@version`, or why there is none to use.
+   *  Like the index, a bundle in the writable layer is never read: its bytes would fail the
+   *  pin closed (§5.2) on every later boot, where the zip's own never could. */
+  private async readSelfHostBundle(name: string, version: string): Promise<{ raw: string } | { miss: string }> {
+    const { index, miss } = await this.readSelfHostIndex();
+    if (index === null) return { miss };
+    const entry = selfHostEntry(index, name, version);
+    if (entry === null) return { miss: `the zip carries no ${name}@${version}` };
+    if (this.dirtyPaths.has(`/${entry.bundle}`)) return { miss: 'writable-layer selfhost bundle' };
+    try {
+      return { raw: await this.fs.readFileAsync(`${APP_ROOT}/${entry.bundle}`) };
+    } catch (e) {
+      return { miss: `the selfhost bundle is unreadable (${(e as Error).message})` };
+    }
+  }
+
+  /**
+   * Seed the zip-carried compile of each self-hosted module vendored this boot (§4.5), then
+   * say once per module where its bytes came from and how many compiles were seeded. Runs
+   * once per boot: the vendoring list is drained.
+   */
+  private async seedSelfHostArtifacts(
+    ctx: { writableLayer: ReadonlySet<string> },
+    appRootRejected?: string,
+  ): Promise<void> {
+    const vendored = this.selfHostVendored.splice(0);
+    if (vendored.length === 0) return;
+    const { index, miss } = await this.readSelfHostIndex();
+    for (const v of vendored) {
+      const outcome = appRootRejected
+        ? { seeded: 0, reason: `app artifacts rejected (${appRootRejected})` }
+        : index === null
+        ? { seeded: 0, reason: miss }
+        : await this.artifactStore.seedSelfHost(index, v, ctx);
+      const bytes = v.from === 'zip' ? 'zip' : `network${v.zipMiss ? ` [zip: ${v.zipMiss}]` : ''}`;
+      // eslint-disable-next-line no-console
+      console.info(
+        `[ir-artifacts] selfhost ${v.name}@${v.version}: bytes from ${bytes}, seeded ${outcome.seeded}/${v.pins.size}` +
+          (outcome.reason ? ` (${outcome.reason})` : ''),
+      );
     }
   }
 
@@ -1141,16 +1263,21 @@ export class Bundler {
    */
   private async vendorModuleFrom(
     moduleName: string,
+    version: string,
     baseUrl: string,
     expectedHashes?: FileHashes,
     timing?: VendorTiming,
   ): Promise<void> {
+    // §4.5: the app's cache zip may carry exactly this version's bytes. Read only when the
+    // host pinned the version (`fetchVendoredModule` never calls the reader otherwise).
+    const source: { from: 'zip' | 'network'; miss?: string } = { from: 'network' };
     const vendored = await fetchVendoredModule(
       moduleName,
       baseUrl,
       (url, integrity) => this.fetchSource(url, integrity),
       expectedHashes,
       timing,
+      { zipBundle: () => this.readSelfHostBundle(moduleName, version), source },
     );
     // SDK_PACKAGING_SPEC §5.2: when the host pinned hashes for this version,
     // verify the fetched bytes BEFORE writing/registering anything — fail the
@@ -1185,6 +1312,17 @@ export class Bundler {
       if (isModule) {
         this.modules.set(path, new Module(path, content, false, this));
       }
+    }
+    // Only pinned, VERIFIED bytes can anchor a zip-carried compile: with no host pin there
+    // is nothing to bind `srcIntegrity` to, and those files compile live as before.
+    if (expectedHashes) {
+      const prefix = `/node_modules/${moduleName}/`;
+      const pins = new Map<string, string>();
+      for (const { path, isModule } of vendored) {
+        const rel = path.slice(prefix.length);
+        if (isModule && typeof expectedHashes[rel] === 'string') pins.set(rel, expectedHashes[rel]);
+      }
+      this.selfHostVendored.push({ name: moduleName, version, pins, from: source.from, zipMiss: source.miss });
     }
     if (timing) {
       timing.verifyMs += tWrite0 - tVerify0;
@@ -1643,6 +1781,7 @@ export class Bundler {
       }
       await this.vendorModuleFrom(
         moduleName,
+        version,
         baseUrl,
         decision.action === 'verify' ? decision.hashes : undefined,
         timing,
