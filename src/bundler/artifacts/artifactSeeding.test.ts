@@ -82,7 +82,7 @@ describe('G2-5 artifact seeding + consult', () => {
     expect((await h.bundler.artifactStore.consult('/app/src/util.ts'))?.content).toBe('/* live */ exports.x = 43;\n');
   });
 
-  it('reset-delete drops the /transpiled entry so it can never resurrect', async () => {
+  it('reset-delete drops the seed so it can never resurrect', async () => {
     // resetCompilation() calls artifactStore.invalidate(filepath) (Module.ts);
     // exercise that mechanism directly — the non-hot resetCompilation path also
     // calls location.reload(), which jsdom can't run.
@@ -97,6 +97,10 @@ describe('G2-5 artifact seeding + consult', () => {
     h.bundler.artifactStore.invalidate('/app/src/util.ts'); // §5.3 reset-delete
     // consult awaits the in-flight delete, then sees the entry gone
     expect(await h.bundler.artifactStore.consult('/app/src/util.ts')).toBeNull();
+    // R3-1443: the in-memory seed itself is gone, so no later consult can serve it; a consult
+    // MISS goes to Babel (artifactWriteThrough.test.ts, 'a MISS transpiles live').
+    const seeds = (h.bundler.artifactStore as unknown as { seededContent: Map<string, string> }).seededContent;
+    expect(seeds.has('/app/src/util.ts')).toBe(false);
   });
 
   it('a dirty path is never seeded (a previous-session edit)', async () => {

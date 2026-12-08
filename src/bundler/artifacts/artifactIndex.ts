@@ -9,7 +9,7 @@ import { absolute, normalize } from '../../utils/path';
  * the security-critical rules (path confinement, manifest-entry membership,
  * `out` confinement, dirty-set, `srcSha` match, readable-layer-only, toolchain
  * stamp) are unit-testable in isolation. The wiring that reads `index.json`,
- * copies artifacts into `/transpiled`, and consults the dirty set lives in the
+ * seeds the artifacts into memory, and consults the dirty set lives in the
  * G2-5 integration; this module is the spine it leans on.
  *
  * Paths here are **repo-relative** (leading-slash, e.g. `/src/App.tsx`) — the

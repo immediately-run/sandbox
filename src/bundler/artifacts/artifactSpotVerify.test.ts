@@ -91,6 +91,10 @@ describe('G2-6 spot-verification', () => {
     h.bundler.artifactStore.discardAll();
     expect(h.bundler.artifactStore.seededPathList()).toEqual([]);
     expect(await h.bundler.artifactStore.consult('/app/src/util.ts')).toBeNull();
+    // `consult` already returns null on the distrust flag; read the map itself so the
+    // clear is what this case proves.
+    const seeds = (h.bundler.artifactStore as unknown as { seededContent: Map<string, string> }).seededContent;
+    expect(seeds.size).toBe(0);
   });
 
   it("the parent's distrust mark makes seeding a no-op", async () => {

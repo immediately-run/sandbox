@@ -85,7 +85,7 @@ export interface BabelLoopback {
   /**
    * R3-48 Gate 2 (G2-0) — the babel-request spy: the `filepath` of every
    * `transform` request the bundler issued over the loopback, in order. A Gate-2
-   * test asserts this is EMPTY for sources served from a seeded `/transpiled`
+   * test asserts this is EMPTY for sources served from a seeded
    * artifact (zero babel-worker transforms, spec §9) and contains exactly the
    * edited file after an HMR edit. Reset with `resetTransformRequests()`.
    */

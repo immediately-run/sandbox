@@ -177,8 +177,9 @@ interface MdxMetadataRootResult {
 
 /**
  * Runtime consumption of pre-transpiled artifacts (PRETRANSPILED_ARTIFACTS_SPEC
- * §5.1 seeding, §5.3 consult / write-through / reset-delete). Owns the
- * `/transpiled` tmpfs and the per-module dependency records that a seeded
+ * §5.1 seeding, §5.3 consult / write-through / reset-delete). Owns the seeded
+ * compiles (held in memory, R3-1443), the `/transpiled` tmpfs that caches live
+ * write-throughs, and the per-module dependency records that a seeded
  * (never-live-transpiled) module needs — its deps live in the index, not in the
  * compiled bytes. All validation is delegated to the pure G2-2 core
  * (`artifactIndex.ts`); this class is the I/O wiring around it.
@@ -282,7 +283,7 @@ export class ArtifactStore {
   }
 
   /**
-   * Seed `/transpiled` from each root's `.immediately.run/artifacts/index.json` (§5.1). Returns
+   * Seed each root's `.immediately.run/artifacts/index.json` into memory (§5.1). Returns
    * the count seeded; a no-op (0) when the index is absent/invalid, the toolchain
    * stamp mismatches, or the readable-layer-only gate fails. Per-file failures
    * (dirty, srcSha mismatch, bad path, …) skip just that file (§5.5).
@@ -370,7 +371,7 @@ export class ArtifactStore {
       const modulePath = `${root}${v.path}`;
       // Only the root that OWNS this path may seed it. Roots may nest (`addRoot` permits it),
       // and `/mnt/w` + `/sub/x.ts` and `/mnt/w/sub` + `/x.ts` are the same module — so without
-      // this the two write the same `/transpiled` entry and the later root silently serves the
+      // this the two seed the same module entry and the later root silently serves the
       // earlier one's bytes. `rootFor` is already the rule `consult` attributes by, so using it
       // here is what makes the two agree, and makes the outcome independent of registration
       // order. With no nesting it is always true and nothing changes.
@@ -849,8 +850,8 @@ export class ArtifactStore {
   }
 
   /**
-   * Discard the whole artifact section for the session (§5.7): delete every
-   * consumed `/transpiled` entry and mark distrusted so nothing is re-consumed
+   * Discard the whole artifact section for the session (§5.7): drop every seed,
+   * delete every consumed module's `/transpiled` entry and mark distrusted so nothing is re-consumed
    * (consult returns null → live transpile). Returns the discarded app paths so the
    * bundler can re-transpile them live this session.
    */
