@@ -535,7 +535,7 @@ export class ArtifactStore {
   }
 
   /**
-   * Drop an app module's `/transpiled` entry (§5.3 reset-delete). Synchronous to
+   * Drop an app module's seed and its `/transpiled` entry (§5.3 reset-delete). Synchronous to
    * call (resetCompilation is sync); the async unlink is tracked so a queued
    * re-transform's `consult` awaits it before reading. A no-op for non-app paths.
    */

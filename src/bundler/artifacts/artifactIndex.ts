@@ -243,12 +243,12 @@ export function outWithinArtifacts(out: string): string | null {
 }
 
 /**
- * Apply every §5.1 per-file seeding rule. A pass authorizes copying
- * `/app/<out>` → `/transpiled/<path>.js` (the caller anchors the mounts); any
- * failure skips that one file (§5.5) with a typed reason for logging.
+ * Apply every §5.1 per-file seeding rule. A pass authorizes seeding `/app/<out>`
+ * into memory as `<path>`'s compile (the caller anchors the mounts); any failure
+ * skips that one file (§5.5) with a typed reason for logging.
  *
  * Order matters: path/membership/confinement and the dirty check run **before**
- * trusting `srcSha`, so a dirty or traversing entry can never reach the copy.
+ * trusting `srcSha`, so a dirty or traversing entry can never reach the seed.
  */
 export function validateSeedEntry(
   rawKey: string,
