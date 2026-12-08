@@ -62,10 +62,15 @@ function componentsTheTranspilerEmits(): string[] {
 }
 
 describe('DEFAULT_SDK_VERSION covers what the transpiler emits', () => {
-  it('every component the transpiler emits is a default MDX component of the installed SDK', () => {
-    const emitted = componentsTheTranspilerEmits();
-    // Guard against a vacuous pass: the probe must actually see the rewritten constructs.
+  // One probe compile for the whole block. The non-vacuity guard runs here, so every
+  // test below fails (rather than passing on an empty list) when run alone with -t.
+  let emitted: string[] = [];
+  beforeAll(() => {
+    emitted = componentsTheTranspilerEmits();
     expect(emitted).toEqual(expect.arrayContaining(['Admonition', 'HeadingAnchor', 'WikiLink']));
+  });
+
+  it('every component the transpiler emits is a default MDX component of the installed SDK', () => {
     const missing = emitted.filter((name) => !(name in DEFAULT_MDX_COMPONENTS));
     expect(missing).toEqual([]);
   });
@@ -83,7 +88,7 @@ describe('DEFAULT_SDK_VERSION covers what the transpiler emits', () => {
       readFileSync(join(__dirname, 'testHarness', 'fixtures', 'sdk-selfhost', `v${floor}.mdx-defaults.json`), 'utf-8'),
     ) as { version: string; components: string[] };
     expect(recorded.version).toBe(floor);
-    const missing = componentsTheTranspilerEmits().filter((name) => !recorded.components.includes(name));
+    const missing = emitted.filter((name) => !recorded.components.includes(name));
     expect(missing).toEqual([]);
   });
 });
