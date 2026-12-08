@@ -83,6 +83,16 @@ describe('G2-6 spot-verification', () => {
     expect(h.sentMessages.find((m) => m.type === 'artifact-distrust')).toBeUndefined();
   });
 
+  // R3-1443 — the seed lives in memory now; a discard must drop the UNCONSUMED seeds too,
+  // not only rely on the distrust flag.
+  it('after a discard, a seeded but never-consumed module is not served', async () => {
+    h = await createBundlerHarness(fixtureWith(await genuineArtifact()));
+    expect((await h.bundler.artifactStore.seed(EMPTY_DIRTY)).seeded).toBe(1);
+    h.bundler.artifactStore.discardAll();
+    expect(h.bundler.artifactStore.seededPathList()).toEqual([]);
+    expect(await h.bundler.artifactStore.consult('/app/src/util.ts')).toBeNull();
+  });
+
   it("the parent's distrust mark makes seeding a no-op", async () => {
     h = await createBundlerHarness(fixtureWith(await genuineArtifact()));
     h.bundler.artifactStore.markDistrusted(); // parent's §5.7 mark for this commit

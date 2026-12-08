@@ -55,6 +55,33 @@ describe('G2-5 artifact seeding + consult', () => {
     expect(h.babel.transformRequests).not.toContain('/app/src/util.ts');
   });
 
+  // R3-1443 — the seed is held in memory; copying every artifact into the /transpiled
+  // tmpfs was a ZenFS write per file and ~330–390 ms of a cold boot.
+  it('seeding writes nothing to /transpiled', async () => {
+    h = await createBundlerHarness(baseFixture(), { forCompile: true });
+    expect((await h.bundler.artifactStore.seed(EMPTY_DIRTY)).seeded).toBe(1);
+    expect(await h.bundler.fs.isFileAsync('/transpiled/app/src/util.ts.js')).toBe(false);
+    expect((await h.bundler.artifactStore.consult('/app/src/util.ts'))?.content).toBe(UTIL_ARTIFACT);
+  });
+
+  // R3-1443 — §5.1's readable-layer-only gate is checked at seed time, so the bytes served
+  // are the bytes read then. A file written at the artifact path afterwards (an app planting
+  // one in its writable layer) must never be served as the seed.
+  it('a seed serves the bytes read at seed time, not what the artifact path holds later', async () => {
+    h = await createBundlerHarness(baseFixture(), { forCompile: true });
+    await h.bundler.artifactStore.seed(EMPTY_DIRTY);
+    await h.bundler.fs.writeFile('/app/.immediately.run/artifacts/transpiled/src/util.ts.js', '/* planted */\n');
+    expect((await h.bundler.artifactStore.consult('/app/src/util.ts'))?.content).toBe(UTIL_ARTIFACT);
+  });
+
+  it('a write-through after a reset-delete wins over the seed', async () => {
+    h = await createBundlerHarness(baseFixture(), { forCompile: true });
+    await h.bundler.artifactStore.seed(EMPTY_DIRTY);
+    h.bundler.artifactStore.invalidate('/app/src/util.ts');
+    await h.bundler.artifactStore.writeThrough('/app/src/util.ts', '/* live */ exports.x = 43;\n', []);
+    expect((await h.bundler.artifactStore.consult('/app/src/util.ts'))?.content).toBe('/* live */ exports.x = 43;\n');
+  });
+
   it('reset-delete drops the /transpiled entry so it can never resurrect', async () => {
     // resetCompilation() calls artifactStore.invalidate(filepath) (Module.ts);
     // exercise that mechanism directly — the non-hot resetCompilation path also

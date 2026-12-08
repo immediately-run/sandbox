@@ -197,6 +197,13 @@ export class ArtifactStore {
   private pendingOps = new Map<string, Promise<void>>();
   // App paths actually seeded from the index (the universe spot-verify samples).
   private seededPaths = new Set<string>();
+  // R3-1443: the seeded compiles themselves, read from the zip ONCE at seed time. They are
+  // not copied into `/transpiled`: that copy was a ZenFS write per artifact, ~330–390 ms of
+  // a cold boot, while the read is a hit in CachedFS's hydrated cache. The bytes are held
+  // rather than re-read from the artifact path at consult time, because §5.1's
+  // readable-layer-only gate is checked once, at seed time; a later read of
+  // `.immediately.run/artifacts/<out>` would serve whatever the app wrote there since.
+  private seededContent = new Map<string, string>();
   // App paths a consult actually served from a seeded artifact (the consumed set).
   private consumed = new Set<string>();
   // Set once a spot-verify mismatch (or any §5.7 distrust) fires: the section is
@@ -441,21 +448,18 @@ export class ArtifactStore {
   }
 
   /**
-   * Seed one module's compile from the zip file at `artifactPath`: copy it to the module's
-   * `/transpiled` slot and record its deps. `false` when the read or the write fails, which
-   * skips just this file (§5.5: the cache fails soft; the module transpiles live). The write
-   * takes the same per-path chain as writeThrough/invalidate (R3-900), so a seed that races
-   * a discard's reset-delete cannot collide on the tmpfs slot.
+   * Seed one module's compile from the zip file at `artifactPath`: hold its bytes in
+   * `seededContent` and record its deps. `false` when the read fails, which skips just this
+   * file (§5.5: the cache fails soft; the module transpiles live).
    */
   private async seedOne(modulePath: string, artifactPath: string, deps: string[]): Promise<boolean> {
+    let content: string;
     try {
-      const content = await this.fs.readFileAsync(artifactPath);
-      await this.runSequenced(transpiledPathFor(modulePath), () =>
-        this.fs.writeFile(transpiledPathFor(modulePath), content),
-      );
+      content = await this.fs.readFileAsync(artifactPath);
     } catch {
       return false;
     }
+    this.seededContent.set(modulePath, content);
     this.deps.set(modulePath, deps);
     this.seededPaths.add(modulePath);
     return true;
@@ -481,22 +485,36 @@ export class ArtifactStore {
   }
 
   /**
-   * Consult `/transpiled` for an app module (§5.3). HIT → the precompiled bytes +
-   * its recorded deps; MISS → null (caller live-transpiles). Awaits any pending op
-   * for this path — a reset-delete OR an in-flight write-through (R3-900) — so a
+   * Consult the store for an app module (§5.3). HIT → the precompiled bytes + its
+   * recorded deps; MISS → null (caller live-transpiles). Awaits any pending op for
+   * this path — a reset-delete OR an in-flight write-through (R3-900) — so a
    * re-transform never reads a stale entry and never reads bytes mid-rewrite.
    */
   async consult(appModulePath: string): Promise<{ content: string; deps: string[] } | null> {
     if (this.distrusted || this.rootFor(appModulePath) === null) return null;
-    const transpiledPath = transpiledPathFor(appModulePath);
-    const pending = this.pendingOps.get(transpiledPath);
+    const pending = this.pendingOps.get(transpiledPathFor(appModulePath));
     if (pending) await pending;
-    if (!(await this.fs.isFileAsync(transpiledPath))) return null;
-    const content = await this.fs.readFileAsync(transpiledPath);
+    const served = await this.servedBytes(appModulePath);
+    if (served === null) return null;
     // Genuinely-served seeded artifacts are the spot-verify universe (§5.7); a
     // written-through module is self-produced and can't be tampered.
-    if (this.seededPaths.has(appModulePath)) this.consumed.add(appModulePath);
-    return { content, deps: this.deps.get(appModulePath) ?? [] };
+    if (served.seeded) this.consumed.add(appModulePath);
+    return { content: served.content, deps: this.deps.get(appModulePath) ?? [] };
+  }
+
+  /**
+   * The bytes `consult` serves for a module: its `/transpiled` write-through when one
+   * exists (a live recompile is never shadowed by its stale seed), else its seeded
+   * compile, else null. One reader for `consult` and `spotVerify`, so the spot-check
+   * compares exactly what was served.
+   */
+  private async servedBytes(appModulePath: string): Promise<{ content: string; seeded: boolean } | null> {
+    const transpiledPath = transpiledPathFor(appModulePath);
+    if (await this.fs.isFileAsync(transpiledPath)) {
+      return { content: await this.fs.readFileAsync(transpiledPath), seeded: false };
+    }
+    const content = this.seededContent.get(appModulePath);
+    return content === undefined ? null : { content, seeded: true };
   }
 
   /**
@@ -524,6 +542,8 @@ export class ArtifactStore {
     if (this.rootFor(appModulePath) === null) return;
     const transpiledPath = transpiledPathFor(appModulePath);
     this.deps.delete(appModulePath);
+    // R3-1443: the seed goes with it, so a reset-delete can never resurrect it (§5.3).
+    this.seededContent.delete(appModulePath);
     // R3-900: the unlink rides the same per-path chain the writes do, so a
     // recompile's writeThrough queued behind it writes into an empty slot
     // instead of racing the unlink (ZenFS `commitNew` → EEXIST).
@@ -793,10 +813,12 @@ export class ArtifactStore {
       let consumedArtifact: string;
       try {
         source = await this.fs.readFileAsync(appModulePath);
-        consumedArtifact = await this.fs.readFileAsync(transpiledPathFor(appModulePath));
-      } catch {
+        const served = await this.servedBytes(appModulePath);
         // The module was reset/evicted since it was consumed — it's live now, not
         // artifact-served; nothing to verify.
+        if (served === null) continue;
+        consumedArtifact = served.content;
+      } catch {
         continue;
       }
       // Re-transpile at the mounted path: for the /app root it is the publisher's
@@ -837,6 +859,7 @@ export class ArtifactStore {
     this.distrusted = true;
     for (const appModulePath of discarded) this.invalidate(appModulePath);
     this.seededPaths.clear();
+    this.seededContent.clear();
     this.consumed.clear();
     return discarded;
   }
