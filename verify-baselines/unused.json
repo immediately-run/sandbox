@@ -1,8 +1,6 @@
 [
-  "package.json:@babel/plugin-proposal-explicit-resource-management",
   "package.json:babel-preset-solid",
   "package.json:postcss-url",
-  "package.json:react-refresh",
   "package.json:solid-refresh",
   "src/FileSystem/CachedFS.ts:FsSnapshotEntry",
   "src/FileSystem/mountWatchEvents.ts:watchWithRelay",
@@ -65,7 +63,6 @@
   "src/services/tests/realm-main.ts:(file)",
   "src/services/tests/realm-worker.ts:(file)",
   "src/services/tests/runner.ts:TestStatus",
-  "src/theme/themeState.ts:ThemeMessage",
   "src/utils/emitter.ts:listenOnce",
   "src/utils/html.ts:getHTMLParts",
   "src/utils/path.ts:extname",

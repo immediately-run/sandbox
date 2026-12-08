@@ -33,4 +33,13 @@ describe('G-MDX-1 — `.mdx` is routed into the shared package chain', () => {
     const tsxIds = preset.mapTransformers({ filepath: '/app/src/App.tsx' } as Module).map(([id]) => id);
     expect(tsxIds).toEqual(['babel-transformer', 'react-refresh-transformer']);
   });
+
+  it('uses the same refresh chain for mounted corpus MDX and TSX', () => {
+    const preset = new ReactPreset();
+    for (const path of ['home.mdx', '_sections/projects.mdx', 'components/Header.tsx']) {
+      const ids = (root: string) => preset.mapTransformers({ filepath: `${root}/${path}` } as Module).map(([id]) => id);
+      expect(ids('/mnt/corpus')).toEqual(ids('/app'));
+      expect(ids('/mnt/corpus')).toContain('react-refresh-transformer');
+    }
+  });
 });

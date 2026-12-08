@@ -21,6 +21,7 @@
  * or not a given reader consumes both.
  */
 import { FS_CHANGE } from '../generated/protocol';
+import { joinMountPath } from '../FileSystem/mountWatchEvents';
 
 /** One server-side change in a mount batch: the path (mount-relative, leading
  *  slash) and its kind — the Node `watch` event mapping is `add`/`remove` →
@@ -45,7 +46,48 @@ export interface FsChangeMessage {
     /** The sandbox mount root the `changes[].path`s are relative to (e.g. `/mnt/{hash}`). */
     path: string;
     changes: MountChange[];
+    /** Only the reader's own corpus edits may execute updated modules. */
+    recompile?: true;
   };
+}
+
+/** Select only already-loaded hot modules: unknown or non-hot paths can reload the
+ * frame rather than refresh it. Mount epochs are independent of the worktree gate. */
+export function mountRecompilePaths(
+  mount: NonNullable<FsChangeMessage['mount']>,
+  getModule: (path: string) => { isHot(): boolean } | undefined,
+): { paths: string[]; nonHot: string[] } {
+  const paths: string[] = [];
+  const nonHot: string[] = [];
+  if (mount.recompile !== true) return { paths, nonHot };
+  for (const change of mount.changes) {
+    const path = joinMountPath(mount.path, change.path);
+    const module = getModule(path);
+    if (!module) continue;
+    if (module.isHot()) paths.push(path);
+    else nonHot.push(path);
+  }
+  return { paths, nonHot };
+}
+
+/** Deliver the watch event even when no module can safely refresh. The injected
+ * scheduler shares the normal worktree compile debouncer in the frame. */
+export function applyMountChange(
+  mount: NonNullable<FsChangeMessage['mount']>,
+  deps: {
+    emit(path: string, changes: MountChange[]): void;
+    getModule(path: string): { isHot(): boolean } | undefined;
+    markFilesChanged(paths: string[]): void;
+    scheduleCompile(): void;
+    warn(message: string): void;
+  },
+): void {
+  deps.emit(mount.path, mount.changes);
+  const { paths, nonHot } = mountRecompilePaths(mount, deps.getModule);
+  for (const path of nonHot) deps.warn(`Corpus edit needs a reload: module is not hot (${path})`);
+  if (paths.length === 0) return;
+  deps.markFilesChanged(paths);
+  deps.scheduleCompile();
 }
 
 /** The fields the working-tree admission rule reads. Tied to {@link FsChangeMessage}

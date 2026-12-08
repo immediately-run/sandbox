@@ -12,6 +12,7 @@ import type { VcsService } from '../../vcs/VcsService';
 import type { FormFactorService } from '../../formFactor/FormFactorService';
 import type { MountService } from '../../mounts/MountService';
 import type { IFrameParentMessageBus } from '../../protocol/iframe';
+import type { RegistryFileFetcher } from '../../FileSystem/RegistryFS';
 
 import { createBundlerFsHarness, type BundlerFsHarness } from './harness';
 import { createBabelLoopback, type BabelLoopback } from './babelLoopback';
@@ -46,11 +47,11 @@ export const INSTALLED_SDK_PACKAGE_JSON: string = readFileSync(
 
 /** The bytes `vendorModuleFrom` writes to `/node_modules/@immediately-run/sdk/package.json`
  *  for the default SDK: a recorded copy of
- *  https://immediately-run.github.io/immediately-run-sdk/v/0.93.2/package.json, fetched
- *  2026-11-23. The SDK's self-host build writes only `{ name, main, module, types }`, so it
+ *  https://immediately-run.github.io/immediately-run-sdk/v/0.96.0/package.json (the gh-pages bytes), recorded
+ *  2026-11-25. The SDK's self-host build writes only `{ name, main, module, types }`, so it
  *  carries no `peerDependencies`. */
 export const SELF_HOSTED_SDK_PACKAGE_JSON: string = readFileSync(
-  join(__dirname, 'fixtures', 'sdk-selfhost', 'v0.93.2.package.json'),
+  join(__dirname, 'fixtures', 'sdk-selfhost', 'v0.96.0.package.json'),
   'utf-8',
 );
 
@@ -189,7 +190,7 @@ export interface BundlerHarness extends BundlerFsHarness {
  * (`transformModule`) — the caller drives `initPreset` itself. */
 export async function createBundlerHarness(
   fixture: Record<string, string | Uint8Array> = COMPILE_FIXTURE,
-  opts: { forCompile?: boolean } = {},
+  opts: { forCompile?: boolean; registryFetcher?: RegistryFileFetcher } = {},
 ): Promise<BundlerHarness> {
   const fsHarness = await createBundlerFsHarness(fixture);
   const babel = await createBabelLoopback();
@@ -221,7 +222,7 @@ export async function createBundlerHarness(
   // spy BEFORE assembling the mounts (the fetcher is captured into RegistryFS there),
   // then assemble them BEFORE any `initPreset`/`compile` — `initPreset` writes the HMR
   // runtime under `/node_modules`, so the mount must exist first.
-  bundler.setRegistryFetcher(fsHarness.fetcher);
+  bundler.setRegistryFetcher(opts.registryFetcher ?? fsHarness.fetcher);
   await bundler.setupModuleMounts();
 
   if (opts.forCompile) {
