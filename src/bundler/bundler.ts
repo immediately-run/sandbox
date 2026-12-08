@@ -136,19 +136,26 @@ function reportSeedDiagnostics(seed: MdxMetadataAdditive): void {
 // recent enough to define every component the current transpiler emits — a default
 // that predates one fails the first file that uses it ("Expected component
 // `HeadingAnchor` to be defined" on 0.16.0, 2026-11-23). defaultSdkVersion.test.ts
-// holds that. The deploy workflow and site-main's verify-sdk-integrity.js extract the
-// version from the FIRST match of the constant's name, an equals sign and a quoted
-// literal in this file: keep the declaration below a single-quoted literal, and never
-// write that shape anywhere above it (a comment included).
+// holds that. The deploy workflows (a `grep -o`, which prints EVERY match) and
+// site-main's verify-sdk-integrity.js (the first match) extract the version from the
+// constant's name, an equals sign and a quoted literal in this file: keep the
+// declaration below a single-quoted literal, and never write that shape anywhere else
+// in this file (a comment included).
 export const DEFAULT_SDK_VERSION = '0.96.0';
 
 // Oldest version each self-hosted module may pin (SDK_PACKAGING_SPEC §5.1(b)).
-// Pins below the floor fail closed at resolve time: 0.2.7 ships a fatal
-// sandboxUtils↔runtime import cycle that infinite-loops this bundler at boot
-// ("Maximum call stack size exceeded"), so booting it would crash anyway —
-// fail with a clear error instead.
-const SELF_HOST_FLOORS: Record<string, string> = {
-  '@immediately-run/sdk': '0.2.8',
+// Pins below the floor fail closed at resolve time with a clear error rather than
+// booting into a known crash. The SDK floor is 0.29.0, the first SDK whose default MDX
+// components define everything the transpiler emits: older SDKs fail any Markdown
+// heading with "Expected component `HeadingAnchor` to be defined" (R3-186). 0.2.7 and
+// earlier additionally ship a sandboxUtils↔runtime import cycle that infinite-loops
+// this bundler at boot. defaultSdkVersion.test.ts holds the floor against the
+// transpiler's output. The deploy workflows extract the SDK floor with a `grep -o` of
+// the quoted module name, a colon and a quoted version in this file, which prints
+// EVERY match: keep the entry below in that shape, and never write that shape anywhere
+// else in this file (a comment included), or the floor becomes two lines.
+export const SELF_HOST_FLOORS: Record<string, string> = {
+  '@immediately-run/sdk': '0.29.0',
 };
 
 // Each self-host `/v/<version>/` path encodes the exact version, so its
