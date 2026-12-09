@@ -1,6 +1,6 @@
 import { ARTIFACT_DISTRUST, STATE } from '../generated/protocol';
 import { BundlerError } from '../errors/BundlerError';
-import { CachedFS } from '../FileSystem/CachedFS';
+import { CachedFS, isNotFoundError } from '../FileSystem/CachedFS';
 import { RegistryFS, RegistryFileFetcher } from '../FileSystem/RegistryFS';
 import { IFrameParentMessageBus } from '../protocol/iframe';
 import { AuthService } from '../auth/AuthService';
@@ -282,10 +282,9 @@ export class Bundler {
 
   parsedPackageJSON: IPackageJSON | null = null;
   // The host-resolved root package.json delivered out-of-band via IInitConfig
-  // (BOOT_SCAFFOLDING_SPEC §3). When set, it is the authoritative source for the
-  // app manifest and the bundler does NOT read `/app/package.json` from the FS —
-  // so the host need not write a synthesized `package.json` into the CoW. Null on
-  // standalone Sandpack / older hosts, where the FS read remains the source.
+  // (BOOT_SCAFFOLDING_SPEC §3). It stands in for a repo that ships no package.json,
+  // so the host need not write a synthesized one into the CoW; a repo's own file
+  // always wins. Null on standalone Sandpack / older hosts.
   configPackageJSON: IPackageJSON | null = null;
   // Map filepath => Module
   modules: Map<string, Module> = new Map();
@@ -566,14 +565,7 @@ export class Bundler {
   }
 
   async processPackageJSON(): Promise<void> {
-    // BOOT_SCAFFOLDING_SPEC §3.3 — prefer the host-resolved package.json delivered
-    // out-of-band; only fall back to the filesystem read when it is absent
-    // (standalone Sandpack / older host).
-    if (this.configPackageJSON) {
-      this.parsedPackageJSON = this.configPackageJSON;
-      return;
-    }
-    const foundPackageJSON = await this.fs.readFileAsync(underAppRoot('/package.json'));
+    const foundPackageJSON = await this.readManifest();
     try {
       this.parsedPackageJSON = JSON.parse(foundPackageJSON);
     } catch (err) {
@@ -1244,21 +1236,34 @@ export class Bundler {
   }
 
   /**
-   * Best-effort read of the app's package.json (used by `addLocalModules`, which
-   * runs before `processPackageJSON`). Returns `''` on any failure so callers
-   * treat it as "no opt-in" and the default injection path is preserved.
+   * The root manifest text. The app's own package.json wins; the host-delivered one
+   * stands in only when the file is definitely absent (BOOT_SCAFFOLDING_SPEC §3.3). Any
+   * other read error is rethrown, so an unreadable file is never taken for a missing one.
+   */
+  private async readManifest(): Promise<string> {
+    try {
+      const path = underAppRoot('/package.json');
+      // The probe is what makes the read refuse a directory of that name.
+      await this.fs.isFileAsync(path);
+      return await this.fs.readFileAsync(path);
+    } catch (err) {
+      if (this.configPackageJSON && isNotFoundError(err)) {
+        return JSON.stringify(this.configPackageJSON);
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * The manifest text for `addLocalModules`, which runs before `processPackageJSON`.
+   * `''` when there is no manifest at all, which callers treat as "nothing declared".
    */
   private async readPackageJsonRaw(): Promise<string> {
-    // Honour the out-of-band package.json here too (BOOT_SCAFFOLDING_SPEC §3.3):
-    // addLocalModules runs before processPackageJSON, so it can't read
-    // `this.parsedPackageJSON` yet — consult the config object directly.
-    if (this.configPackageJSON) {
-      return JSON.stringify(this.configPackageJSON);
-    }
     try {
-      return await this.fs.readFileAsync(underAppRoot('/package.json'));
-    } catch {
-      return '';
+      return await this.readManifest();
+    } catch (err) {
+      if (isNotFoundError(err)) return '';
+      throw err;
     }
   }
 
@@ -1666,8 +1671,8 @@ export class Bundler {
   }
 
   /** The out-of-band host-resolved package.json (BOOT_SCAFFOLDING_SPEC §3), set
-   *  from IInitConfig before the initial compile. Undefined → the bundler reads
-   *  `/app/package.json` from the filesystem as before (standalone fallback). */
+   *  from IInitConfig before the initial compile. Used only when the repo has no
+   *  `/app/package.json`. */
   setConfigPackageJSON(pkg: IPackageJSON | undefined): void {
     this.configPackageJSON = pkg ?? null;
   }
