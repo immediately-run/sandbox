@@ -922,8 +922,8 @@ export class Bundler {
         }
       }
     } else {
-      // §5.3 consult: a covered app source may already be transpiled in
-      // `/transpiled` (seeded at boot, or written through earlier this session). A
+      // §5.3 consult: a covered app source may already be transpiled (seeded into
+      // memory at boot, or written through to `/transpiled` earlier this session). A
       // HIT skips the Babel chain entirely — a seeded module is never transpiled
       // live (the §9 "zero babel transforms" criterion). Continue graph traversal
       // from the index's deps exactly as a precompiled CDN module does.
@@ -989,8 +989,7 @@ export class Bundler {
 
   /**
    * Seed every artifact root, then adopt what was seeded. The two belong together: seeding
-   * without adopting writes artifacts into `/transpiled` that a pre-registered module would
-   * never read, which is the silent-no-op this pairing exists to prevent.
+   * without adopting holds artifacts that a pre-registered module would never read, which is the silent-no-op this pairing exists to prevent.
    */
   async seedArtifacts(ctx: { dirtySet: ReadonlySet<string>; writableLayer: ReadonlySet<string> }): Promise<SeedResult> {
     const result = await this.artifactStore.seed(ctx);
@@ -1038,7 +1037,7 @@ export class Bundler {
    * WRITTEN AND REGISTERED as `Module`s at mount-registration time
    * (`addGitDependencyModule`), which happens before the seed pass. Without this step every
    * library module would take the "exists, not compiled" branch and be transpiled live, so
-   * the library's artifacts would be seeded into `/transpiled` and then never read — the
+   * the library's artifacts would be seeded and then never read — the
    * whole point, silently lost.
    *
    * Only ever upgrades: a module that already compiled is left alone, and a consult MISS
@@ -2189,7 +2188,7 @@ export class Bundler {
       }
     }
 
-    // §5.1 seed `/transpiled` from the cache zip's pre-transpiled artifacts before
+    // §5.1 seed the cache zip's pre-transpiled artifacts (into memory) before
     // entrypoint traversal, so covered sources are consulted (not transpiled)
     // below. Absent/invalid/stamp-mismatched artifacts are a no-op (live boot).
     if (this.isFirstLoad) {
@@ -2217,7 +2216,7 @@ export class Bundler {
         // indistinguishable from "the code never ran" if it says nothing.
         // eslint-disable-next-line no-console
         console.info(
-          `[ir-artifacts] seeded ${seedResult.seeded} pre-transpiled artifact(s) into /transpiled ` +
+          `[ir-artifacts] seeded ${seedResult.seeded} pre-transpiled artifact(s) ` +
             `across ${this.artifactStore.rootCount()} root(s)`,
         );
       }
