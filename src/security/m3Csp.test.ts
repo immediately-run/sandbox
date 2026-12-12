@@ -146,13 +146,17 @@ describe('M3 per-frame CSP (UI_AS_APPS §G1a / R3-234)', () => {
       expect(header('Permissions-Policy')).toBe(M3_PERMISSIONS_POLICY);
     });
 
-    it('sets no policy on any other path — M0-M2 keep index.html untouched', () => {
-      const others = hosting.headers.filter((h: { source: string }) => h.source !== '/m3.html');
-      for (const block of others) {
-        for (const h of block.headers) {
-          expect(h.key).not.toMatch(/^(Content-Security-Policy|Permissions-Policy)$/i);
-        }
-      }
+    it('limits policy headers to the hardened document and companion runtime assets', () => {
+      const policyPaths = hosting.headers
+        .filter((block: { headers: { key: string }[] }) =>
+          block.headers.some(({ key }) => /^(Content-Security-Policy|Permissions-Policy)$/i.test(key)),
+        )
+        .map((block: { source: string }) => block.source);
+      expect(policyPaths.sort()).toEqual([
+        '/companion-stage/compiler-*.js',
+        '/companion-stage/runner.html',
+        '/m3.html',
+      ]);
     });
 
     it('no *.html can be FABRICATED by the SPA rewrite (R3-353/R3-354)', () => {
