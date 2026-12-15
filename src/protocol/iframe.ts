@@ -122,6 +122,8 @@ export class IFrameParentMessageBus {
         // The chrome region this frame occupies (R3-114); absent for standalone /
         // older hosts. Forwarded verbatim by the sandpack client's `register(...)`.
         region: data.region,
+        // The manifest for a repo that ships no package.json (BOOT_SCAFFOLDING_SPEC §3).
+        packageJSON: data.packageJSON,
       };
       this.initConfig = config;
       const configResolvers = this.initConfigResolvers;

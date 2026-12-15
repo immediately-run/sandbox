@@ -43,11 +43,9 @@ export interface IInitConfig {
   // Absent for standalone apps / older hosts that don't report it.
   region?: string;
   // The host-resolved root package.json for the app being booted, delivered
-  // out-of-band (BOOT_SCAFFOLDING_SPEC §3): the parsed object the bundler would
-  // otherwise read from `/app/package.json`. The immediately.run host supplies
-  // it so no synthesized `package.json` need be written into the CoW writable
-  // layer. Optional — absent on standalone Sandpack / older hosts, where the
-  // bundler falls back to the filesystem read (`processPackageJSON`).
+  // out-of-band (BOOT_SCAFFOLDING_SPEC §3) so no synthesized one need be written into
+  // the CoW writable layer. The bundler uses it only when the repo has no
+  // `/app/package.json` (`readManifest`); absent on standalone Sandpack / older hosts.
   packageJSON?: IPackageJSON;
 }
 
