@@ -48,9 +48,9 @@ export const selectionsEqual = (a: HostThemeSelection, b: HostThemeSelection): b
  * accepted by ThemeService's runtime guard. */
 export interface ThemeMessage {
   type: typeof THEME_MESSAGE;
+  theme: HostTheme;
+  themeKey: string;
   modeId: string;
   /** What the user chose, `system` included. Read by the SDK, not by the frame. */
   modeSelection?: string;
-  theme: HostTheme;
-  themeKey: string;
 }

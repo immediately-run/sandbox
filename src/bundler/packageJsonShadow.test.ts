@@ -20,7 +20,7 @@ const REPO_PKG = {
   peerDependencies: { react: '^18.3.0' },
   'immediately.run': { render: 'app' },
 };
-/** What sandpack-client's `createPackageJSON()` generates when a repo has none. */
+/** The manifest sandpack-client generates (its createPackageJSON, in immediately-run-sandpack) when a repo has none. */
 const GENERATED = { name: 'sandpack-project', main: '/index.js', dependencies: {}, devDependencies: {} };
 const NO_MANIFEST: Record<string, string> = {
   'README.md': '# notes',
