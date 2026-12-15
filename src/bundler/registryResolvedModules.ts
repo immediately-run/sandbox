@@ -227,6 +227,14 @@ export async function fetchVendoredModule(
   expected?: Record<string, string>,
   /** Boot-profiling sink (optional); accumulates manifest- vs files-fetch ms. */
   timing?: VendorTiming,
+  /** The zip-carried copy (PRETRANSPILED_ARTIFACTS_SPEC §4.5, R3-1440). `zipBundle` reads
+   *  the app zip's `bundle.json` for this exact version, or says why there is none to use;
+   *  it is consulted only on the host-pinned path. `source.from` reports where the bytes
+   *  came from and `source.miss` why the zip copy was not used, for the boot log. */
+  zip?: {
+    zipBundle: () => Promise<{ raw: string } | { miss: string }>;
+    source?: { from: 'zip' | 'network'; miss?: string };
+  },
 ): Promise<VendoredFile[]> {
   const toVendored = (rel: string, content: string): VendoredFile => ({
     path: `/node_modules/${moduleName}/${rel}`,
@@ -259,12 +267,34 @@ export async function fetchVendoredModule(
     const rels = Object.keys(fileHashesOf(expected));
     const tFiles0 = vendorNow();
     let contents: string[] | null = null;
+    // ZERO requests when the app's cache zip carries this version (§4.5). The zip is
+    // transport, exactly like the network bundle below: every file it yields is verified
+    // against the host pin downstream, and a zip copy that is absent, unreadable, or short
+    // of a pinned file falls through to the network rather than failing the boot.
+    if (zip) {
+      let miss: string | undefined;
+      try {
+        const read = await zip.zipBundle();
+        if ('miss' in read) {
+          miss = read.miss;
+        } else {
+          contents = unpackSelfHostBundle(read.raw, rels);
+          if (contents === null) miss = 'the zip bundle does not parse or lacks a pinned file';
+        }
+      } catch (e) {
+        miss = `the zip read failed (${(e as Error).message})`;
+      }
+      if (zip.source) {
+        if (contents !== null) zip.source.from = 'zip';
+        else zip.source.miss = miss;
+      }
+    }
     // ONE request when the version ships a bundle (see SELFHOST_BUNDLE_FILE). Any
     // failure here — the fetch, the shape, a file it does not carry — falls through to
     // the per-file batch below rather than failing the boot: the bundle is an
     // accelerator, and the files it would have carried are still published singly.
     const bundlePin = expected[SELFHOST_BUNDLE_FILE];
-    if (bundlePin !== undefined) {
+    if (contents === null && bundlePin !== undefined) {
       try {
         contents = unpackSelfHostBundle(await fetchSource(`${baseUrl}/${SELFHOST_BUNDLE_FILE}`, bundlePin), rels);
       } catch {

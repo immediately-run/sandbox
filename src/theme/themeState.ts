@@ -44,12 +44,13 @@ export const REQUEST_THEME_MESSAGE = REQUEST_THEME;
 export const selectionsEqual = (a: HostThemeSelection, b: HostThemeSelection): boolean =>
   a.theme === b.theme && a.themeKey === b.themeKey && a.modeId === b.modeId;
 
-/** A theme push message from the parent. */
+/** The full theme push wire shape. Older hosts sending just `theme` remain
+ * accepted by ThemeService's runtime guard. */
 export interface ThemeMessage {
   type: typeof THEME_MESSAGE;
-  theme: HostTheme;
-  themeKey: string;
   modeId: string;
   /** What the user chose, `system` included. Read by the SDK, not by the frame. */
   modeSelection?: string;
+  theme: HostTheme;
+  themeKey: string;
 }

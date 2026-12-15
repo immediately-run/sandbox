@@ -8,7 +8,7 @@
  *
  * So both repos drive the SAME object, published once as
  * `@immediately-run/sandbox-protocol/fixtures`. The SDK has the mirror of this file
- * (`test/wireFixtures.test.ts`). Deleting a field from a fixture must fail BOTH; if it
+ * (`immediately-run-sdk/src/wireFixtures.test.ts`). Deleting a field from a fixture must fail BOTH; if it
  * only fails one, the fixture stopped being a cross-side proof and became two
  * independent assertions that happened to agree.
  *

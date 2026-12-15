@@ -12,6 +12,7 @@ import type { VcsService } from '../../vcs/VcsService';
 import type { FormFactorService } from '../../formFactor/FormFactorService';
 import type { MountService } from '../../mounts/MountService';
 import type { IFrameParentMessageBus } from '../../protocol/iframe';
+import type { RegistryFileFetcher } from '../../FileSystem/RegistryFS';
 
 import { createBundlerFsHarness, type BundlerFsHarness } from './harness';
 import { createBabelLoopback, type BabelLoopback } from './babelLoopback';
@@ -189,7 +190,7 @@ export interface BundlerHarness extends BundlerFsHarness {
  * (`transformModule`) — the caller drives `initPreset` itself. */
 export async function createBundlerHarness(
   fixture: Record<string, string | Uint8Array> = COMPILE_FIXTURE,
-  opts: { forCompile?: boolean } = {},
+  opts: { forCompile?: boolean; registryFetcher?: RegistryFileFetcher } = {},
 ): Promise<BundlerHarness> {
   const fsHarness = await createBundlerFsHarness(fixture);
   const babel = await createBabelLoopback();
@@ -221,7 +222,7 @@ export async function createBundlerHarness(
   // spy BEFORE assembling the mounts (the fetcher is captured into RegistryFS there),
   // then assemble them BEFORE any `initPreset`/`compile` — `initPreset` writes the HMR
   // runtime under `/node_modules`, so the mount must exist first.
-  bundler.setRegistryFetcher(fsHarness.fetcher);
+  bundler.setRegistryFetcher(opts.registryFetcher ?? fsHarness.fetcher);
   await bundler.setupModuleMounts();
 
   if (opts.forCompile) {

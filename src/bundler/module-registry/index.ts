@@ -5,7 +5,8 @@ import {
   transformFile,
 } from '@immediately-run/transpiler';
 
-import { UNSUPPORTED_BUILTIN_MODULE_PATH } from '../shims';
+import { UNSUPPORTED_BUILTIN_MODULE_PATH, NODE_SHIMMED_BUILTIN_NAMES } from '../shims';
+import { parseNodeModulePath } from './cdnLayoutResolve';
 import * as logger from '../../utils/logger';
 import { sortObj } from '../../utils/object';
 import { Bundler } from '../bundler';
@@ -19,13 +20,18 @@ import { SELF_HOST_BASES } from '../moduleOrigins';
 import {
   EsmFallbackFetcher,
   EsmFallbackSubpathLoader,
+  EsmFallbackPackageIndexLoader,
+  EsmFallbackPackageIndex,
+  EsmFallbackIndexRequired,
   esmFallbackEntryUrl,
   esmFallbackModulePath,
   esmFallbackSubpathPath,
   fetchEsmFallbackSource,
   nativeEsmFallbackFetcher,
   nativeEsmFallbackSubpathLoader,
+  nativeEsmFallbackPackageIndexLoader,
   synthesizeEsmFallbackModule,
+  withFallbackSubpathExports,
 } from './esm-fallback';
 import { NodeModule } from './NodeModule';
 import {
@@ -94,6 +100,7 @@ export class ModuleRegistry {
     bundler: Bundler,
     private esmFallbackFetcher: EsmFallbackFetcher | null = nativeEsmFallbackFetcher,
     private esmFallbackSubpathLoader: EsmFallbackSubpathLoader | null = nativeEsmFallbackSubpathLoader,
+    private esmFallbackPackageIndexLoader: EsmFallbackPackageIndexLoader | null = nativeEsmFallbackPackageIndexLoader,
   ) {
     this.bundler = bundler;
   }
@@ -504,6 +511,118 @@ export class ModuleRegistry {
     this.esmFallbackSubpathLoader = loader;
   }
 
+  setEsmFallbackPackageIndexLoader(loader: EsmFallbackPackageIndexLoader | null): void {
+    this.esmFallbackPackageIndexLoader = loader;
+  }
+
+  // One exact-version file index per registered fallback package for this frame.
+  // Failed requests leave no memoized result; concurrent requests share one wait.
+  private esmFallbackIndexedPackages = new Set<string>();
+  private esmFallbackIndexPromises = new Map<string, Promise<boolean>>();
+  private fallbackPublishedManifests = new Map<string, string>();
+  private fallbackDependencyPromises = new Map<string, Promise<boolean>>();
+  private fallbackDependencyAttempts = 0;
+
+  /** Recover only dependencies declared by an indexed fallback's published manifest.
+   * Existing selections, git libraries, SDKs and builtin shims always win. */
+  async ensureFallbackDeclaredDependency(specifier: string, importer: string): Promise<boolean> {
+    const parent = parseNodeModulePath(importer);
+    const name = packageNameOf(specifier);
+    if (
+      !parent ||
+      !name ||
+      name.startsWith('.') ||
+      name.includes(':') ||
+      Object.hasOwn(SELF_HOST_BASES, name) ||
+      NODE_SHIMMED_BUILTIN_NAMES.includes(name) ||
+      name === '__node-unsupported'
+    )
+      return false;
+    const published = this.fallbackPublishedManifests.get(parent.pkg);
+    if (!published) return false;
+    const range = JSON.parse(published).dependencies?.[name];
+    if (typeof range !== 'string' || !range.trim() || /^(?:file:|git|https?:|workspace:|npm:)/.test(range))
+      return false;
+    const pending = this.fallbackDependencyPromises.get(name);
+    if (pending) return pending;
+    if (
+      this.modules.has(name) ||
+      this.manifest.some((entry) => entry.n === name) ||
+      Object.hasOwn(this.bundler.parsedPackageJSON?.dependencies ?? {}, name) ||
+      this.bundler.registryResolvedNames().has(name) ||
+      !this.esmFallbackPackageIndexLoader
+    )
+      return false;
+    if (this.fallbackDependencyAttempts >= UNDECLARED_IMPORT_RESCUE_BUDGET) {
+      throw new Error(`Fallback declared-dependency rescue budget exhausted loading ${name} from ${parent.pkg}`);
+    }
+    this.fallbackDependencyAttempts += 1;
+    const promise = (async () => {
+      const index = await this.esmFallbackPackageIndexLoader!(name, range);
+      // Another loader may have selected this package while metadata was in flight.
+      if (this.modules.has(name)) return true;
+      const files = { ...index.files, 'package.json': { c: index.packageJSON, d: [], t: false } };
+      // Publish through the CoW as well: the initial failed resolution may have
+      // already copied directory/manifest absence into the writable layer.
+      await this.bundler.fs.writeFile(esmFallbackSubpathPath(name, 'package.json'), index.packageJSON);
+      this.modules.set(name, new NodeModule(name, index.version, files, []));
+      this.fallbackPublishedManifests.set(name, index.packageJSON);
+      this.bundler.invalidatePackageFileIndex(name, Object.keys(files));
+      return true;
+    })().finally(() => this.fallbackDependencyPromises.delete(name));
+    this.fallbackDependencyPromises.set(name, promise);
+    return promise;
+  }
+
+  async ensureEsmFallbackPackageIndex(name: string): Promise<boolean> {
+    if (!this.esmFallbacks.has(name) || !this.esmFallbackSubpathLoader || !this.esmFallbackPackageIndexLoader) {
+      return false;
+    }
+    const module = this.modules.get(name);
+    if (!module) return false;
+    if (this.esmFallbackIndexedPackages.has(name)) return true;
+    let promise = this.esmFallbackIndexPromises.get(name);
+    if (!promise) {
+      promise = (async () => {
+        let index: EsmFallbackPackageIndex;
+        try {
+          index = await this.esmFallbackPackageIndexLoader!(name, this.esmFallbacks.get(name)!);
+        } catch (error) {
+          logger.warn(`esm.sh fallback file-index fetch failed for ${name}; the resolution error stands`, error);
+          return false;
+        }
+        // Preserve the synthesized root and any already-materialized code. The
+        // remaining tarball files are numeric RegistryFS entries, read lazily.
+        const manifest = module.files['package.json'];
+        if (!manifest || typeof manifest !== 'object')
+          throw new Error(`Fallback package ${name} has no synthesized manifest`);
+        const manifestCode = withFallbackSubpathExports(manifest.c, index.packageJSON);
+        // The node_modules CoW can retain a read-up copy of the old manifest.
+        // Publish changed exports into its writable layer before releasing waiters.
+        if (manifestCode !== manifest.c) {
+          await this.bundler.fs.writeFile(esmFallbackSubpathPath(name, 'package.json'), manifestCode);
+        }
+        module.files = {
+          ...index.files,
+          ...module.files,
+          'package.json': { ...manifest, c: manifestCode },
+        };
+        if (module.version !== index.version) {
+          logger.warn(
+            `Fallback ${name}: synthesized root resolved independently from ${module.version}; raw package files pinned to ${index.version}. A publish between origins can cause version skew.`,
+          );
+        }
+        module.version = index.version;
+        this.fallbackPublishedManifests.set(name, index.packageJSON);
+        this.bundler.invalidatePackageFileIndex(name, [...Object.keys(index.files), 'package.json']);
+        this.esmFallbackIndexedPackages.add(name);
+        return true;
+      })().finally(() => this.esmFallbackIndexPromises.delete(name));
+      this.esmFallbackIndexPromises.set(name, promise);
+    }
+    return promise;
+  }
+
   /** Test seam for the root fallback fetcher (same rationale as the loader seam). */
   setEsmFallbackFetcher(fetcher: EsmFallbackFetcher | null): void {
     this.esmFallbackFetcher = fetcher;
@@ -528,10 +647,9 @@ export class ModuleRegistry {
    * file and precompiles its module — identical to what `loadModuleDependencies`
    * does for the files a CDN module inlines.
    *
-   * Scope: SINGLE FILE per call — exactly the subpath the app imported. A
-   * relative require INSIDE that file for a sibling the tarball also carries is
-   * NOT materialized by this rail (it maps to the R3-411 stub that throws on
-   * call), where a primary-CDN package would have its whole file map served.
+   * A relative dependency missing from this synthetic map can subsequently
+   * hydrate the exact-version tarball file index. RegistryFS then reads only
+   * the reached siblings, preserving normal extension/directory resolution.
    *
    * Returns TRUE when the subpath is resolvable after the call — including when
    * it was already materialized (the early return; nothing is fetched). Returns
@@ -566,6 +684,7 @@ export class ModuleRegistry {
     try {
       code = await this.esmFallbackSubpathLoader!(name, range, subpath);
     } catch (err) {
+      if (err instanceof EsmFallbackIndexRequired) return false;
       logger.warn(
         `esm.sh fallback subpath fetch failed for ${name}@${range}/${subpath}; the resolution error stands`,
         err,

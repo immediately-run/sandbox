@@ -1,7 +1,7 @@
 import { Emitter } from '../utils/emitter';
 import { IFrameParentMessageBus } from '../protocol/iframe';
 import { ThemeService } from './ThemeService';
-import { THEME_MESSAGE, HostTheme } from './themeState';
+import { THEME_MESSAGE, HostTheme, type ThemeMessage } from './themeState';
 
 // Minimal stand-in for the message bus: ThemeService only consumes `onMessage`.
 const makeBus = () => {
@@ -25,6 +25,20 @@ describe('ThemeService', () => {
     expect(theme.getTheme()).toBe('light');
     fire(themeMsg('dark'));
     expect(theme.getTheme()).toBe('dark');
+  });
+
+  it('accepts the full current theme wire shape without changing its polarity-only API', () => {
+    const { bus, fire } = makeBus();
+    const theme = new ThemeService(bus);
+    const message: ThemeMessage = {
+      type: THEME_MESSAGE,
+      theme: 'light',
+      themeKey: 'custom-theme',
+      modeId: 'day',
+      modeSelection: 'system',
+    };
+    fire(message);
+    expect(theme.getTheme()).toBe('light');
   });
 
   it('ignores unrelated messages and malformed theme values', () => {

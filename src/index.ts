@@ -48,7 +48,7 @@ import {
 import { IFrameParentMessageBus } from './protocol/iframe';
 import { HOST_MOUNT_ROOTS, REPO_MOUNT_ROOTS, admitMountAdd, isAllowedMountPath } from './protocol/mountAdmission';
 import { applyMountAdd } from './protocol/mountSequence';
-import { FsChangeGate } from './protocol/fsChange';
+import { FsChangeGate, applyMountChange } from './protocol/fsChange';
 // The versions this frame announces on the handshake (T45). Both are plain
 // compile-time constants OWNED BY THIS REPO — R3-274d retired the build step that
 // read the SDK's number out of a sibling checkout. See protocol/version.ts.
@@ -425,11 +425,19 @@ class SandpackInstance {
         // the frame's scope applied). Turn them into ZenFS watch events on the
         // shared fs's context — zenfs's Port backend can't forward them itself,
         // and without this leg `fs.promises.watch` on a space stayed silent for
-        // every remote writer while reads stayed fresh. NOT a recompile trigger:
-        // the bundler owns `/app` only, and space bytes live outside it.
+        // every remote writer while reads stayed fresh. Only batches explicitly
+        // flagged as the reader's own corpus edits may also refresh compiled modules.
         if (message.mount && typeof message.mount.path === 'string' && Array.isArray(message.mount.changes)) {
           this.readyPromise
-            .then(() => mountWatchRelay.emit(message.mount.path, message.mount.changes))
+            .then(() => {
+              applyMountChange(message.mount, {
+                emit: (path, changes) => mountWatchRelay.emit(path, changes),
+                getModule: (path) => this.bundler.getModule(path),
+                markFilesChanged: (paths) => this.bundler.markFilesChanged(paths),
+                scheduleCompile: () => this.compileDebouncer.debounce(() => this.runCompile()),
+                warn: logger.warn,
+              });
+            })
             .catch(logger.error);
           break;
         }
