@@ -25,8 +25,9 @@ export interface IPackageJSON {
    */
   'immediately.run'?: {
     /**
-     * Names of otherwise-vendored local modules (see `LOCAL_MODULES`) that this
-     * app wants resolved from the CDN registry at its *pinned* version instead
+     * Names of otherwise-vendored local modules (the set the bundler's
+     * `LOCAL_MODULES` list held until 473c9d3 removed it) that this app wants
+     * resolved from the CDN registry at its *pinned* version instead
      * of receiving the injected singleton. Opt-in per app: the dual-mode signal
      * that makes per-app SDK versions real. Only safe for an SDK that carries
      * the §4 transport fallback (`@immediately-run/sdk` >= 0.2.7), since a

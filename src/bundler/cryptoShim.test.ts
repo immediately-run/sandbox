@@ -104,13 +104,41 @@ describe.each([
 
   // Finding 5: getRandomValues throws QuotaExceededError above 65536 bytes.
   it.each([65536, 65537, 100000, 200001])('randomBytes(%i) works above the getRandomValues quota', (size) => {
-    const shim = load();
-    const bytes = shim.randomBytes(size);
-    expect(bytes).toHaveLength(size);
-    // Every chunk was filled: an all-zero tail would mean a chunk was skipped.
-    expect(bytes.subarray(size - 32).some((b) => b !== 0)).toBe(true);
-    // …including the bytes just past the first chunk boundary.
-    if (size > 65536) expect(bytes.subarray(65536, 65568).some((b) => b !== 0)).toBe(true);
+    // Observe real Web Crypto calls: a legitimate random byte can be zero, so
+    // nonzero-content assertions make a one-byte final chunk fail 1/256 times.
+    const random = jest.spyOn(globalThis.crypto, 'getRandomValues');
+    try {
+      const shim = load();
+      const bytes = shim.randomBytes(size);
+      expect(bytes).toHaveLength(size);
+      let filled = 0;
+      for (const [chunk] of random.mock.calls) {
+        expect(chunk!.buffer).toBe(bytes.buffer);
+        expect(chunk!.byteOffset).toBe(bytes.byteOffset + filled);
+        expect(chunk!.byteLength).toBeGreaterThan(0);
+        expect(chunk!.byteLength).toBeLessThanOrEqual(65536);
+        filled += chunk!.byteLength;
+      }
+      expect(filled).toBe(size);
+    } finally {
+      random.mockRestore();
+    }
+  });
+
+  it('allows a zero byte in the one-byte trailing chunk', () => {
+    const random = jest.spyOn(globalThis.crypto, 'getRandomValues').mockImplementation((array) => {
+      if (!(array instanceof Uint8Array)) throw new TypeError('expected a byte view');
+      array.fill(array.byteLength === 1 ? 0 : 127);
+      return array;
+    });
+    try {
+      const bytes = load().randomBytes(65537);
+      expect(random.mock.calls.map(([chunk]) => chunk!.byteLength)).toEqual([65536, 1]);
+      expect(bytes[0]).toBe(127);
+      expect(bytes[65536]).toBe(0);
+    } finally {
+      random.mockRestore();
+    }
   });
 
   it('randomFillSync fills a >64 KiB buffer, and honours offset/size', () => {

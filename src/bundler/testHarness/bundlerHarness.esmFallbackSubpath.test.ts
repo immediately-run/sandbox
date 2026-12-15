@@ -82,6 +82,9 @@ beforeAll(async () => {
   mockedFetchModule.mockResolvedValue({ f: {}, m: [] });
   // esm.sh serves the package ROOT as a self-contained ESM module…
   h.bundler.moduleRegistry.setEsmFallbackFetcher(async () => 'export const anything = 1;');
+  // This fixture isolates direct raw subpaths; the relative/named-export file
+  // index rail has its own harness with a complete recorded file-index port.
+  h.bundler.moduleRegistry.setEsmFallbackPackageIndexLoader(null);
   // …and the subpath rail serves the raw tarball file (unpkg in production;
   // here the vendored published bytes).
   h.bundler.moduleRegistry.setEsmFallbackSubpathLoader(
