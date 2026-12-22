@@ -55,6 +55,15 @@ describe('the fs-change handler consults the admission gate', () => {
     expect(compile).toBeGreaterThan(admit);
   });
 
+  it('announces the batch to app code after the rebuild is scheduled', () => {
+    const branch = fsChangeBranch().slice(fsChangeBranch().indexOf('// The parent observed'));
+    const announce = branch.indexOf('this.filesChanged.fire(message.paths ?? [])');
+    expect(announce).toBeGreaterThan(branch.indexOf('this.compileDebouncer.debounce('));
+    expect(INDEX).toMatch(
+      /onFilesChanged: \(listener[^)]*\) => void\) => \{\s*const subscription = this\.filesChanged\.event\(listener\);/,
+    );
+  });
+
   it('keeps the gate as instance state, so its memory spans batches', () => {
     // A gate constructed per message would remember nothing and admit everything.
     expect(INDEX).toMatch(/private\s+fsChangeGate\s*=\s*new\s+FsChangeGate\(\)\s*;/);

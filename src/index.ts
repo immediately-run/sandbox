@@ -58,6 +58,7 @@ import { applyThemeCanvas } from './theme/themeCanvas';
 import { ThemeService } from './theme/ThemeService';
 import { REQUEST_THEME_MESSAGE } from './theme/themeState';
 import { Debouncer } from './utils/Debouncer';
+import { Emitter } from './utils/emitter';
 import { DisposableStore } from './utils/Disposable';
 import { getDocumentHeight } from './utils/document';
 import { ParentImmutableFetchResult, registerParentImmutableFetch } from './utils/fetch';
@@ -107,6 +108,10 @@ class SandpackInstance {
   /** Refuses a working-tree `fs-change` batch this frame has already applied, so a
    *  re-announcement recompiles nothing. Owns its own memory — see `FsChangeGate`. */
   private fsChangeGate = new FsChangeGate();
+  /** The paths of each batch this frame rebuilds for, repo-relative with a leading slash. The
+   *  discovery global publishes it, so the SDK can re-read a file no module imports, such as the
+   *  author token file. */
+  private filesChanged = new Emitter<string[]>();
   // The repo's Port-backed fs (mounted at /app); kept so it can also be
   // dual-mounted at its canonical /mnt/{hash} address (§11.2, handleRepoMount).
   private repoPortFs?: Awaited<ReturnType<typeof resolveMountConfig>>;
@@ -187,6 +192,10 @@ class SandpackInstance {
       // Default to the legacy /app path; upgraded to the canonical /mnt/{hash}
       // path when the host answers `request-repo-mount` (FILE_SHARING §11.2).
       appMountPath: APP_ROOT,
+      onFilesChanged: (listener: (paths: string[]) => void) => {
+        const subscription = this.filesChanged.event(listener);
+        return () => subscription.dispose();
+      },
     };
     this.announceHandshake();
 
@@ -473,6 +482,8 @@ class SandpackInstance {
             const paths = (message.paths ?? []).map((p: string) => underAppRoot(p));
             this.bundler.markFilesChanged(paths);
             this.compileDebouncer.debounce(() => this.runCompile());
+            // Last: a listener is app code, and one that throws must not cost the rebuild.
+            this.filesChanged.fire(message.paths ?? []);
           })
           .catch(logger.error);
         break;
