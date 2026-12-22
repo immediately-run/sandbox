@@ -3,7 +3,7 @@
 // entry through esm.sh-internal specifiers (static, side-effect, re-export, dynamic),
 // written as gzipped JSON `{ entry, recordedAt, modules: { url: body } }`.
 //
-//   node scripts/record-esm-graph.mjs <entry-url> <out.json.gz>
+//   npm run record:esm-graph -- <entry-url> <out.json.gz>
 //
 // The fixtures under src/bundler/testHarness/fixtures/esm-sh/ were recorded with the
 // externals the production sandbox sends (see esmFallbackEntryUrl). A regex scan is
