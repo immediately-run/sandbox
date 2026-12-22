@@ -565,15 +565,7 @@ export class Bundler {
   }
 
   async processPackageJSON(): Promise<void> {
-    const foundPackageJSON = await this.readManifest();
-    try {
-      this.parsedPackageJSON = JSON.parse(foundPackageJSON);
-    } catch (err) {
-      // Makes the bundler a bit more error-prone to invalid pkg.json's
-      if (!this.parsedPackageJSON) {
-        throw err;
-      }
-    }
+    this.parsedPackageJSON = JSON.parse(await this.readManifest());
   }
 
   async resolveEntryPoint(): Promise<string> {

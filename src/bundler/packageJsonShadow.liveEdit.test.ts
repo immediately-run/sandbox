@@ -53,4 +53,12 @@ describe('live package.json edits with a delivered manifest', () => {
     await h.bundler.compile();
     expect(reload).toHaveBeenCalledTimes(1);
   }, 60000);
+
+  it('rejects a malformed live edit instead of using a stale or delivered manifest', async () => {
+    reload.mockClear();
+    await fs.promises.writeFile(PKG, '{ not json');
+    h.bundler.markFilesChanged([PKG]);
+    await expect(h.bundler.compile()).rejects.toThrow(SyntaxError);
+    expect(reload).not.toHaveBeenCalled();
+  }, 60000);
 });
