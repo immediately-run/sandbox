@@ -1,5 +1,5 @@
 // check:untested — coverage mode for src/** (the plan is
-// docs/content/plans/untested-coverage in the docs repo).
+// plans/untested-coverage in the hq repo).
 //
 // The name check this replaces asked "does a file with the same stem and a
 // .test. extension exist?". Coverage mode asks "are this diff's changed lines
@@ -17,6 +17,11 @@
 // glob that seeding needs anyway is kept. CI-only instrumentation is out for
 // the same reason: there is no local cost to avoid, and local == CI keeps the
 // gate honest. A diff that changes no logic file skips the run.
+//
+// The pass uses two workers. With coverage on, a worker can grow past 5 GB, and
+// jest's default of three on a 4-core, 16 GB machine (a CI runner's size) had one
+// killed for memory; jest 27 then waits for its suite for ever. Two workers
+// finish in the same time.
 //
 // The coverage provider is jest's default (babel/istanbul). The v8 provider
 // reports every source line as a statement here, comments included, so every
@@ -100,6 +105,7 @@ if (seeding || changedLogic.length > 0) {
       'test',
       '--',
       '--forceExit',
+      '--maxWorkers=2',
       '--coverage',
       '--coverageProvider=babel',
       '--coverageReporters=json',
