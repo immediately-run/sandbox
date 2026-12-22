@@ -13,24 +13,32 @@ jest.mock('@immediately-run/transpiler', () => {
   return { ...actual, transformFile: jest.fn() };
 });
 
+import { FRONTMATTER_REJECTED_KEY } from '@immediately-run/mdx-plugins/frontmatter';
 import { transformFile, TRANSPILER_VERSION } from '@immediately-run/transpiler';
 
+import { extractMetadata } from '../bundler';
 import { createBundlerHarness, lastMetadataOf, type BundlerHarness } from '../testHarness/bundlerHarness';
 import { EMBEDDED_TOOLCHAIN_HASH } from './embeddedToolchainHash';
 
 const ARTIFACT = '/* pre-transpiled post */ export default function(){ return null; }\n';
 const SOURCE = '---\ntitle: Real\n---\n\n# real post\n';
+// An unquoted `key: a: b` line: the parser rejects the whole block, `render: safe` included.
+const REJECTED_SOURCE = '---\nrender: safe\ndescription: x (nav: top)\n---\n\n# real post\n';
 const EMPTY_DIRTY = { dirtySet: new Set<string>(), writableLayer: new Set<string>() };
 
 // A covered page is either `.mdx` or plain `.md` (R3-1368): both are seeded from the
 // sidecar, so both must be re-derived and compared here.
 // `sidecar` is the frontmatter the cache-zip sidecar claims for the page; absent, the
 // fixture ships no sidecar and the live walk fills the store.
-const fixtureFor = (rel: string, sidecar?: Record<string, unknown>): Record<string, string> => ({
+const fixtureFor = (
+  rel: string,
+  sidecar?: Record<string, unknown>,
+  source: string = SOURCE,
+): Record<string, string> => ({
   'package.json': JSON.stringify({ name: 'sv', main: 'src/index.ts' }),
   'index.html': '<!doctype html><div id="root"></div>',
   'src/index.ts': 'export default 1;\n',
-  [rel]: SOURCE,
+  [rel]: source,
   '.immediately.run/contribute-manifest.json': JSON.stringify({
     schemaVersion: 1,
     commitSha: 'a'.repeat(40),
@@ -75,8 +83,8 @@ describe.each(['content/post.mdx', 'content/post.md'])(
 
     // The store is filled by its real producer, `preloadMDXMetadata`: from the sidecar
     // when the fixture ships one, by the live walk when it does not.
-    const seedConsume = async (sidecar?: Record<string, unknown>) => {
-      h = await createBundlerHarness(fixtureFor(rel, sidecar), { forCompile: true });
+    const seedConsume = async (sidecar?: Record<string, unknown>, source?: string) => {
+      h = await createBundlerHarness(fixtureFor(rel, sidecar, source), { forCompile: true });
       expect((await h.bundler.artifactStore.seed(EMPTY_DIRTY)).seeded).toBe(1);
       await h.bundler.preloadMDXMetadata();
       // A consult marks the page consumed → it enters the spot-verify universe.
@@ -102,6 +110,32 @@ describe.each(['content/post.mdx', 'content/post.md'])(
 
       expect(await h.bundler.artifactStore.consult(POST_PATH)).not.toBeNull();
       expect(h.sentMessages.find((m) => m.type === 'artifact-distrust')).toBeUndefined();
+    });
+
+    describe('a source whose block the parser rejects (R3-1352)', () => {
+      beforeEach(() => jest.spyOn(console, 'warn').mockImplementation(() => undefined));
+      afterEach(() => jest.restoreAllMocks());
+
+      it('passes the rejected row the live scan would write — no distrust', async () => {
+        const row = extractMetadata({ path: POST_PATH, code: REJECTED_SOURCE })!.data;
+        expect(row).toHaveProperty(FRONTMATTER_REJECTED_KEY);
+        await seedConsume(row, REJECTED_SOURCE);
+
+        await h.bundler.runSpotVerify();
+
+        expect(await h.bundler.artifactStore.consult(POST_PATH)).not.toBeNull();
+        expect(h.sentMessages.find((m) => m.type === 'artifact-distrust')).toBeUndefined();
+      });
+
+      it('distrusts a sidecar that claims the block parsed', async () => {
+        await seedConsume({ title: 'Forged' }, REJECTED_SOURCE);
+
+        await h.bundler.runSpotVerify();
+
+        expect(await h.bundler.artifactStore.consult(POST_PATH)).toBeNull();
+        const distrust = h.sentMessages.find((m) => m.type === 'artifact-distrust');
+        expect(distrust?.data).toMatchObject({ reason: 'spot-verify-mismatch' });
+      });
     });
 
     it('does not compare a row the live walk wrote (no sidecar) — no distrust', async () => {

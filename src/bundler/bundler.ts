@@ -59,7 +59,8 @@ import { SELF_HOST_BASES } from './moduleOrigins';
 import { sdkPeerDependencies } from './selfHostPeers';
 import { retryFetch, registerImmutableUrlPrefix } from '../utils/fetch';
 import { basename, dirname } from '../utils/path';
-import { FrontmatterParseResult, parseFrontmatter } from '@immediately-run/transpiler';
+import type { FrontmatterParseResult } from '@immediately-run/transpiler';
+import { deriveFrontmatter } from './frontmatterRow';
 import { withHeadings } from './headings';
 import { isFrontmatterSource } from './frontmatterSource';
 import {
@@ -213,7 +214,8 @@ interface IBundlerOpts {
 export const extractMetadata = (file: ISandboxFile): FrontmatterParseResult | null => {
   if (isFrontmatterSource(file.path)) {
     try {
-      const parseResult = parseFrontmatter(file.code);
+      const parseResult = deriveFrontmatter(file.code);
+      if (parseResult.rejected) console.warn(`Error parsing metadata for ${file.path}`, parseResult.rejected);
       if (Object.keys(parseResult.data).length > 0) {
         // The empty-frontmatter drop is part of the envelope contract — an entry
         // with no frontmatter stays unindexed, so it contributes no headings row
