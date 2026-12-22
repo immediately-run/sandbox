@@ -24,9 +24,8 @@ import {
   EsmFallbackPackageIndex,
   EsmFallbackIndexRequired,
   esmFallbackEntryUrl,
-  esmFallbackModulePath,
   esmFallbackSubpathPath,
-  fetchEsmFallbackSource,
+  fetchEsmFallbackGraph,
   nativeEsmFallbackFetcher,
   nativeEsmFallbackSubpathLoader,
   nativeEsmFallbackPackageIndexLoader,
@@ -475,9 +474,17 @@ export class ModuleRegistry {
     );
     const entryUrl = esmFallbackEntryUrl(name, range, externals);
 
-    let source: string;
+    // Every module of the esm.sh graph is transpiled through the SAME chain the
+    // bundler runs, so its `require("react")` binds to the app's React, not a
+    // second instance.
+    const transpile = async (path: string, code: string): Promise<{ code: string; deps: string[] }> => {
+      const transformed = await transformFile({ path: esmFallbackSubpathPath(name, path), code });
+      if ('error' in transformed) throw new Error(`transpile of ${path} failed: ${transformed.error.message}`);
+      return transformed;
+    };
+    let files: Awaited<ReturnType<typeof fetchEsmFallbackGraph>>;
     try {
-      source = await fetchEsmFallbackSource(entryUrl, this.esmFallbackFetcher!);
+      files = await fetchEsmFallbackGraph(entryUrl, this.esmFallbackFetcher!, transpile);
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       throw new Error(
@@ -485,16 +492,7 @@ export class ModuleRegistry {
       );
     }
 
-    // Transpile the esm.sh ES module through the SAME chain the bundler runs, so
-    // its `require("react")` binds to the app's React, not a second instance.
-    const transformed = await transformFile({ path: esmFallbackModulePath(name), code: source });
-    if ('error' in transformed) {
-      throw new Error(
-        `Could not use the esm.sh fallback for "${name}@${range}": transpile failed: ${transformed.error.message}`,
-      );
-    }
-
-    const module = synthesizeEsmFallbackModule(name, range, transformed.code, transformed.deps);
+    const module = synthesizeEsmFallbackModule(name, range, files);
     const processedNodeModule = new NodeModule(name, range, module.f, module.m);
     this.modules.set(name, processedNodeModule);
     logger.debug('resolved module via esm.sh fallback (shared-React transpile)', name, range, entryUrl);
