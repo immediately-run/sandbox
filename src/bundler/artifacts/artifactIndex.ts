@@ -198,17 +198,22 @@ function divergentPrefix(a: string, b: string): [string, string] {
   return [a.slice(0, n), b.slice(0, n)];
 }
 
-/** The one-line mismatch report the bundler logs (once per root per boot). Kept as a
- *  pure function so the string a drill greps for is the one the tests pin. Hashes are
- *  shortened to a prefix the eye compares (see `divergentPrefix`). */
-export function formatStampMismatch(root: string, m: ToolchainStampMismatch): string {
+/** The fields that differ, both values each. Hashes are shortened to a prefix the eye
+ *  compares (see `divergentPrefix`). */
+export function describeStampMismatch(m: ToolchainStampMismatch): string {
   const parts = m.fields.map((f) => {
     if (f === 'version') return `version: zip ${m.stamped.version} ≠ runtime ${m.embedded.version}`;
     const [z, r] = divergentPrefix(m.stamped.toolchainHash, m.embedded.toolchainHash);
     return `toolchainHash: zip ${z}… ≠ runtime ${r}…`;
   });
-  return `[ir-artifacts] ${root}: toolchain stamp mismatch (${parts.join(
-    '; ',
+  return parts.join('; ');
+}
+
+/** The one-line mismatch report the bundler logs (once per root per boot). Kept as a
+ *  pure function so the string a drill greps for is the one the tests pin. */
+export function formatStampMismatch(root: string, m: ToolchainStampMismatch): string {
+  return `[ir-artifacts] ${root}: toolchain stamp mismatch (${describeStampMismatch(
+    m,
   )}) — the zip's artifacts are ignored; live-transpiling`;
 }
 
