@@ -29,8 +29,12 @@ export const REQUEST_THEME_MESSAGE = REQUEST_THEME;
 /** True when two themes are equal (used to suppress no-op change events). */
 export const themesEqual = (a: HostTheme, b: HostTheme): boolean => a === b;
 
-/** A theme push message from the parent. */
+/** The full theme push wire shape. ThemeService consumes polarity only; older
+ * hosts sending just `theme` remain accepted by its runtime guard. */
 export interface ThemeMessage {
   type: typeof THEME_MESSAGE;
+  modeId: string;
+  modeSelection?: string;
   theme: HostTheme;
+  themeKey: string;
 }

@@ -9,7 +9,7 @@ import { absolute, normalize } from '../../utils/path';
  * the security-critical rules (path confinement, manifest-entry membership,
  * `out` confinement, dirty-set, `srcSha` match, readable-layer-only, toolchain
  * stamp) are unit-testable in isolation. The wiring that reads `index.json`,
- * copies artifacts into `/transpiled`, and consults the dirty set lives in the
+ * seeds the artifacts into memory, and consults the dirty set lives in the
  * G2-5 integration; this module is the spine it leans on.
  *
  * Paths here are **repo-relative** (leading-slash, e.g. `/src/App.tsx`) — the
@@ -243,12 +243,12 @@ export function outWithinArtifacts(out: string): string | null {
 }
 
 /**
- * Apply every §5.1 per-file seeding rule. A pass authorizes copying
- * `/app/<out>` → `/transpiled/<path>.js` (the caller anchors the mounts); any
- * failure skips that one file (§5.5) with a typed reason for logging.
+ * Apply every §5.1 per-file seeding rule. A pass authorizes seeding `/app/<out>`
+ * into memory as `<path>`'s compile (the caller anchors the mounts); any failure
+ * skips that one file (§5.5) with a typed reason for logging.
  *
  * Order matters: path/membership/confinement and the dirty check run **before**
- * trusting `srcSha`, so a dirty or traversing entry can never reach the copy.
+ * trusting `srcSha`, so a dirty or traversing entry can never reach the seed.
  */
 export function validateSeedEntry(
   rawKey: string,

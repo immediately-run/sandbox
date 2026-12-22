@@ -39,8 +39,8 @@ export const ESM_ORIGIN = 'https://esm.sh';
 /**
  * Self-hosted, versioned builds published by a module's own release CI, keyed by
  * module name (`SDK_PACKAGING_SPEC §5/§11`, Option A). Each `<base>/v/<version>/`
- * path encodes the exact version, so its responses are immutable.
+ * path encodes the exact version, so its responses are immutable. The map lives in
+ * `@immediately-run/platform-constants` since R3-1439, because the cache-zip emitter
+ * fetches the same origin to carry the SDK in the zip (PRETRANSPILED_ARTIFACTS_SPEC §4.5).
  */
-export const SELF_HOST_BASES: Record<string, string> = {
-  '@immediately-run/sdk': 'https://immediately-run.github.io/immediately-run-sdk',
-};
+export { SELF_HOST_BASES } from '@immediately-run/platform-constants';

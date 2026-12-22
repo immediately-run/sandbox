@@ -1,8 +1,11 @@
 import { APP_ROOT, MANIFEST_SIDECAR_PATH } from '../../fsLayout';
+import { selfHostEntry, type SelfHostIndex } from './selfHostIndex';
+import { isFrontmatterSource } from '../frontmatterSource';
 import {
   MDX_METADATA_SIDECAR_PATH,
   type MdxMetadataRejection,
   parseMdxMetadataSidecar,
+  SELFHOST_INDEX_PATH,
 } from '@immediately-run/platform-constants';
 import { parseFrontmatter, transformFile } from '@immediately-run/transpiler';
 import {
@@ -174,8 +177,9 @@ interface MdxMetadataRootResult {
 
 /**
  * Runtime consumption of pre-transpiled artifacts (PRETRANSPILED_ARTIFACTS_SPEC
- * §5.1 seeding, §5.3 consult / write-through / reset-delete). Owns the
- * `/transpiled` tmpfs and the per-module dependency records that a seeded
+ * §5.1 seeding, §5.3 consult / write-through / reset-delete). Owns the seeded
+ * compiles (held in memory, R3-1443), the `/transpiled` tmpfs that caches live
+ * write-throughs, and the per-module dependency records that a seeded
  * (never-live-transpiled) module needs — its deps live in the index, not in the
  * compiled bytes. All validation is delegated to the pure G2-2 core
  * (`artifactIndex.ts`); this class is the I/O wiring around it.
@@ -194,6 +198,13 @@ export class ArtifactStore {
   private pendingOps = new Map<string, Promise<void>>();
   // App paths actually seeded from the index (the universe spot-verify samples).
   private seededPaths = new Set<string>();
+  // R3-1443: the seeded compiles themselves, read from the zip ONCE at seed time. They are
+  // not copied into `/transpiled`: that copy was a ZenFS write per artifact, ~330–390 ms of
+  // a cold boot, while the read is a hit in CachedFS's hydrated cache. The bytes are held
+  // rather than re-read from the artifact path at consult time, because §5.1's
+  // readable-layer-only gate is checked once, at seed time; a later read of
+  // `.immediately.run/artifacts/<out>` would serve whatever the app wrote there since.
+  private seededContent = new Map<string, string>();
   // App paths a consult actually served from a seeded artifact (the consumed set).
   private consumed = new Set<string>();
   // Set once a spot-verify mismatch (or any §5.7 distrust) fires: the section is
@@ -208,6 +219,8 @@ export class ArtifactStore {
   // Roots already seeded, so a second `seed()` (a post-boot library registration) only
   // does the new ones.
   private seededRoots = new Set<string>();
+  /** The roots `seedSelfHost` registered (§4.5): spot-verify samples them as their own stratum. */
+  private selfHostRoots = new Set<string>();
   // The same guard for the frontmatter sidecar. It is a SEPARATE set because the two seeds
   // run at different moments: the app root's metadata is read at boot (it decides whether the
   // tree is live-walked), while a root registered later is metadata-seeded alongside its
@@ -270,7 +283,7 @@ export class ArtifactStore {
   }
 
   /**
-   * Seed `/transpiled` from each root's `.immediately.run/artifacts/index.json` (§5.1). Returns
+   * Seed each root's `.immediately.run/artifacts/index.json` into memory (§5.1). Returns
    * the count seeded; a no-op (0) when the index is absent/invalid, the toolchain
    * stamp mismatches, or the readable-layer-only gate fails. Per-file failures
    * (dirty, srcSha mismatch, bad path, …) skip just that file (§5.5).
@@ -358,7 +371,7 @@ export class ArtifactStore {
       const modulePath = `${root}${v.path}`;
       // Only the root that OWNS this path may seed it. Roots may nest (`addRoot` permits it),
       // and `/mnt/w` + `/sub/x.ts` and `/mnt/w/sub` + `/x.ts` are the same module — so without
-      // this the two write the same `/transpiled` entry and the later root silently serves the
+      // this the two seed the same module entry and the later root silently serves the
       // earlier one's bytes. `rootFor` is already the rule `consult` attributes by, so using it
       // here is what makes the two agree, and makes the outcome independent of registration
       // order. With no nesting it is always true and nothing changes.
@@ -381,27 +394,8 @@ export class ArtifactStore {
       }
       const out = decision.kind === 'library' ? decision.out : v.out;
       const deps = decision.kind === 'library' ? decision.deps : v.deps;
-      let content: string;
-      try {
-        // `out` is the confined `.immediately.run/artifacts/...` path; read it from the root.
-        content = await this.fs.readFileAsync(`${root}/${out}`);
-      } catch {
-        continue;
-      }
-      // Same per-path chain as writeThrough/invalidate (R3-900) — a seed that
-      // races a discard's reset-delete must not collide on the tmpfs slot.
-      // And the §5.5 per-file rule applies to the write too: a rejected write
-      // skips just this file (the cache fails soft; the module transpiles live).
-      try {
-        await this.runSequenced(transpiledPathFor(modulePath), () =>
-          this.fs.writeFile(transpiledPathFor(modulePath), content),
-        );
-      } catch {
-        continue;
-      }
-      this.deps.set(modulePath, deps);
-      this.seededPaths.add(modulePath);
-      seeded++;
+      // `out` is the confined `.immediately.run/artifacts/...` path; read it from the root.
+      if (await this.seedOne(modulePath, `${root}/${out}`, deps)) seeded++;
     }
     if (notOwned.length) {
       this.notOwnedSeeds.push(...notOwned);
@@ -410,6 +404,66 @@ export class ArtifactStore {
     if (libraryVariantMissing) result.libraryVariantMissing = libraryVariantMissing;
     if (libraryVariantRejected) result.libraryVariantRejected = libraryVariantRejected;
     return result;
+  }
+
+  /**
+   * Seed the zip-carried compile of one self-hosted module (PRETRANSPILED_ARTIFACTS_SPEC
+   * §4.5, D-PTA-7; R3-1440). `vendored.pins` maps each module file the bundler just
+   * VERIFIED against the host pin to that pin; an index entry is seeded only when its
+   * `srcIntegrity` is exactly that pin, so a compile can only ever be served for the bytes
+   * the host vouched for. Everything else about it is an ordinary artifact: the module's
+   * mount becomes a root (so `consult`, `adoptSeededModules` and the §5.7 spot-verify,
+   * which re-transpiles at the mounted path, treat it like any other), and every miss is a
+   * live transpile, never a distrust.
+   */
+  async seedSelfHost(
+    index: SelfHostIndex | null,
+    vendored: { name: string; version: string; pins: ReadonlyMap<string, string> },
+    ctx: { writableLayer: ReadonlySet<string> },
+  ): Promise<{ seeded: number; reason?: string }> {
+    if (this.distrusted) return { seeded: 0, reason: 'artifacts distrusted' };
+    if (index === null) return { seeded: 0, reason: 'the zip carries no selfhost index' };
+    const mismatch = toolchainMismatch(index.toolchain, this.embedded);
+    if (mismatch) return { seeded: 0, reason: `toolchain stamp mismatch (${mismatch.fields.join(', ')})` };
+    const entry = selfHostEntry(index, vendored.name, vendored.version);
+    if (entry === null) return { seeded: 0, reason: `the zip carries no ${vendored.name}@${vendored.version}` };
+    // §5.1 readable-layer-only: the index and every compile must come from the zip, never
+    // from a file the session wrote. Keyed repo-relative, like the app root's own gate.
+    const inputs = [`/${SELFHOST_INDEX_PATH}`, ...Object.values(entry.files).map((f) => `/${f.out}`)];
+    if (!readableLayerOnly(inputs, ctx.writableLayer)) return { seeded: 0, reason: 'writable-layer artifact' };
+
+    const root = `/node_modules/${vendored.name}`;
+    this.addRoot(root);
+    this.selfHostRoots.add(root);
+    // The module's own subtree has no `.immediately.run/artifacts/` of its own; mark it seeded
+    // so a later `seed()` pass does not go looking for one.
+    this.seededRoots.add(root);
+    let seeded = 0;
+    for (const [rel, file] of Object.entries(entry.files)) {
+      if (vendored.pins.get(rel) !== file.srcIntegrity) continue;
+      const modulePath = `${root}/${rel}`;
+      if (this.rootFor(modulePath) !== root) continue;
+      if (await this.seedOne(modulePath, `${APP_ROOT}/${file.out}`, file.deps)) seeded++;
+    }
+    return { seeded };
+  }
+
+  /**
+   * Seed one module's compile from the zip file at `artifactPath`: hold its bytes in
+   * `seededContent` and record its deps. `false` when the read fails, which skips just this
+   * file (§5.5: the cache fails soft; the module transpiles live).
+   */
+  private async seedOne(modulePath: string, artifactPath: string, deps: string[]): Promise<boolean> {
+    let content: string;
+    try {
+      content = await this.fs.readFileAsync(artifactPath);
+    } catch {
+      return false;
+    }
+    this.seededContent.set(modulePath, content);
+    this.deps.set(modulePath, deps);
+    this.seededPaths.add(modulePath);
+    return true;
   }
 
   /**
@@ -432,22 +486,36 @@ export class ArtifactStore {
   }
 
   /**
-   * Consult `/transpiled` for an app module (§5.3). HIT → the precompiled bytes +
-   * its recorded deps; MISS → null (caller live-transpiles). Awaits any pending op
-   * for this path — a reset-delete OR an in-flight write-through (R3-900) — so a
+   * Consult the store for an app module (§5.3). HIT → the precompiled bytes + its
+   * recorded deps; MISS → null (caller live-transpiles). Awaits any pending op for
+   * this path — a reset-delete OR an in-flight write-through (R3-900) — so a
    * re-transform never reads a stale entry and never reads bytes mid-rewrite.
    */
   async consult(appModulePath: string): Promise<{ content: string; deps: string[] } | null> {
     if (this.distrusted || this.rootFor(appModulePath) === null) return null;
-    const transpiledPath = transpiledPathFor(appModulePath);
-    const pending = this.pendingOps.get(transpiledPath);
+    const pending = this.pendingOps.get(transpiledPathFor(appModulePath));
     if (pending) await pending;
-    if (!(await this.fs.isFileAsync(transpiledPath))) return null;
-    const content = await this.fs.readFileAsync(transpiledPath);
+    const served = await this.servedBytes(appModulePath);
+    if (served === null) return null;
     // Genuinely-served seeded artifacts are the spot-verify universe (§5.7); a
     // written-through module is self-produced and can't be tampered.
-    if (this.seededPaths.has(appModulePath)) this.consumed.add(appModulePath);
-    return { content, deps: this.deps.get(appModulePath) ?? [] };
+    if (served.seeded) this.consumed.add(appModulePath);
+    return { content: served.content, deps: this.deps.get(appModulePath) ?? [] };
+  }
+
+  /**
+   * The bytes `consult` serves for a module: its `/transpiled` write-through when one
+   * exists (a live recompile is never shadowed by its stale seed), else its seeded
+   * compile, else null. One reader for `consult` and `spotVerify`, so the spot-check
+   * compares exactly what was served.
+   */
+  private async servedBytes(appModulePath: string): Promise<{ content: string; seeded: boolean } | null> {
+    const transpiledPath = transpiledPathFor(appModulePath);
+    if (await this.fs.isFileAsync(transpiledPath)) {
+      return { content: await this.fs.readFileAsync(transpiledPath), seeded: false };
+    }
+    const content = this.seededContent.get(appModulePath);
+    return content === undefined ? null : { content, seeded: true };
   }
 
   /**
@@ -467,7 +535,7 @@ export class ArtifactStore {
   }
 
   /**
-   * Drop an app module's `/transpiled` entry (§5.3 reset-delete). Synchronous to
+   * Drop an app module's seed and its `/transpiled` entry (§5.3 reset-delete). Synchronous to
    * call (resetCompilation is sync); the async unlink is tracked so a queued
    * re-transform's `consult` awaits it before reading. A no-op for non-app paths.
    */
@@ -475,6 +543,8 @@ export class ArtifactStore {
     if (this.rootFor(appModulePath) === null) return;
     const transpiledPath = transpiledPathFor(appModulePath);
     this.deps.delete(appModulePath);
+    // R3-1443: the seed goes with it, so a reset-delete can never resurrect it (§5.3).
+    this.seededContent.delete(appModulePath);
     // R3-900: the unlink rides the same per-path chain the writes do, so a
     // recompile's writeThrough queued behind it writes into an empty slot
     // instead of racing the unlink (ZenFS `commitNew` → EEXIST).
@@ -726,17 +796,30 @@ export class ArtifactStore {
       frontmatterOf?: (appModulePath: string) => Record<string, any> | undefined;
     },
   ): Promise<SpotVerifyResult> {
-    const universe = [...this.consumed];
-    const sample = sampleWithoutReplacement(universe, Math.min(k, universe.length));
+    // The self-host compiles (§4.5) are their own stratum: K from them on top of K from
+    // everything else. Pooled, the SDK's ~100 seeds would dilute the draw over the app's own
+    // artifacts roughly fiftyfold, and those are the bytes a forged zip most wants served.
+    const selfHost: string[] = [];
+    const rest: string[] = [];
+    for (const path of this.consumed) {
+      const root = this.rootFor(path);
+      (root !== null && this.selfHostRoots.has(root) ? selfHost : rest).push(path);
+    }
+    const sample = [
+      ...sampleWithoutReplacement(rest, Math.min(k, rest.length)),
+      ...sampleWithoutReplacement(selfHost, Math.min(k, selfHost.length)),
+    ];
     for (const appModulePath of sample) {
       let source: string;
       let consumedArtifact: string;
       try {
         source = await this.fs.readFileAsync(appModulePath);
-        consumedArtifact = await this.fs.readFileAsync(transpiledPathFor(appModulePath));
-      } catch {
+        const served = await this.servedBytes(appModulePath);
         // The module was reset/evicted since it was consumed — it's live now, not
         // artifact-served; nothing to verify.
+        if (served === null) continue;
+        consumedArtifact = served.content;
+      } catch {
         continue;
       }
       // Re-transpile at the mounted path: for the /app root it is the publisher's
@@ -750,12 +833,12 @@ export class ArtifactStore {
       }
       // §3 frontmatter extension: `srcSha` binds the source blob, NOT the derived
       // frontmatter the sidecar seeded. Re-derive it from the re-read source (this
-      // is the ONLY runtime path that re-reads a covered `.mdx` — verify-on-read is
+      // is the ONLY runtime path that re-reads a covered source — verify-on-read is
       // dead on the consult-HIT path) and deep-compare; a mismatch is a forged/divergent
       // sidecar → distrust the section. Same source bytes → same parser output, so no
       // false positive for a benign publisher (the CLI uses this same parser, §1.3).
       const seededFrontmatter = opts?.frontmatterOf?.(appModulePath);
-      if (seededFrontmatter !== undefined && appModulePath.endsWith('.mdx')) {
+      if (seededFrontmatter !== undefined && isFrontmatterSource(appModulePath)) {
         const liveFrontmatter = parseFrontmatter(source).data;
         if (JSON.stringify(liveFrontmatter) !== JSON.stringify(seededFrontmatter)) {
           this.discardAll();
@@ -767,8 +850,8 @@ export class ArtifactStore {
   }
 
   /**
-   * Discard the whole artifact section for the session (§5.7): delete every
-   * consumed `/transpiled` entry and mark distrusted so nothing is re-consumed
+   * Discard the whole artifact section for the session (§5.7): drop every seed,
+   * delete every consumed module's `/transpiled` entry and mark distrusted so nothing is re-consumed
    * (consult returns null → live transpile). Returns the discarded app paths so the
    * bundler can re-transpile them live this session.
    */
@@ -777,6 +860,7 @@ export class ArtifactStore {
     this.distrusted = true;
     for (const appModulePath of discarded) this.invalidate(appModulePath);
     this.seededPaths.clear();
+    this.seededContent.clear();
     this.consumed.clear();
     return discarded;
   }
