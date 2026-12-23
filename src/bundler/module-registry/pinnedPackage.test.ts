@@ -134,6 +134,67 @@ describe('packages the host has hashes for (IR-150)', () => {
     expect(npm.requested).toEqual([]);
   });
 
+  it("keep the platform's version when the CDN insists on a prerelease nobody asked for", async () => {
+    cdnManifest.mockResolvedValue([
+      { n: 'react', v: '19.4.0-canary-1', d: 0 },
+      { n: 'react-dom', v: '19.4.0-canary-1', d: 0 },
+      { n: 'scheduler', v: '0.29.0-canary-1', d: 1 },
+    ]);
+    const reg = registry();
+    await boot(reg);
+    expect(reg.modules.get('react')?.version).toBe(v('react'));
+    expect(reg.modules.get('scheduler')?.version).toBe(v('scheduler'));
+    expect(cdnManifest).toHaveBeenCalledTimes(1);
+  });
+
+  it("do not excuse another package's unrequested prerelease", async () => {
+    cdnManifest.mockResolvedValue([
+      { n: 'react', v: '19.4.0-canary-1', d: 0 },
+      { n: 'motion', v: '2.0.0-beta.1', d: 0 },
+    ]);
+    await expect(boot(registry(), { react: v('react'), motion: '^1.0.0' })).rejects.toThrow('("motion"→2.0.0-beta.1)');
+  });
+
+  describe("when the CDN drops an app's range and unpkg cannot say what it means", () => {
+    /** esm.sh's answer to the version question; any other URL gets a module. */
+    const esmSays = (packageJSON: string): void => {
+      resolveFallback.mockRejectedValue(new Error('unpkg is down'));
+      esm.mockImplementation(async (url: string) =>
+        url.endsWith('/package.json') ? packageJSON : 'export default {};\n',
+      );
+    };
+
+    it('loads what esm.sh serves for a version the host has no hashes for', async () => {
+      esmSays('{"version":"18.3.1"}');
+      const reg = registry();
+      await boot(reg, { react: '^18.0.0' });
+      expect(esm.mock.calls[0]).toEqual(['https://esm.sh/react@^18.0.0/package.json']);
+      expect(esm).toHaveBeenLastCalledWith(expect.stringContaining('/react@18.3.1?'));
+      expect(reg.modules.get('react')?.version).toBe('18.3.1');
+      expect(reg.deferredFailure('react')).toBeUndefined();
+    });
+
+    it("loads the checked copy when the range means the platform's version", async () => {
+      esmSays(JSON.stringify({ version: v('react-dom') }));
+      const reg = registry();
+      await boot(reg, { 'react-dom': '^19.0.0' });
+      expect(esm).toHaveBeenCalledTimes(1);
+      expect(reg.modules.get('scheduler')?.version).toBe(v('scheduler'));
+      expect(npm.requested).toContain(unpkgFileUrl('react-dom', v('react-dom'), 'package.json'));
+    });
+
+    it.each(['{"version":"^19.0.0"}', '{}', 'not json'])(
+      'defers the package when esm.sh answers %s, and loads nothing unchecked',
+      async (answer) => {
+        esmSays(answer);
+        const reg = registry();
+        await boot(reg, { react: '^19.0.0' });
+        expect(reg.deferredFailure('react')).toBeDefined();
+        expect(esm).toHaveBeenCalledTimes(1);
+      },
+    );
+  });
+
   it.each([
     ['a file', REB, rebUrl],
     ['a tarball', 'core-js', coreJsUrl],
@@ -184,6 +245,31 @@ describe('packages the host has hashes for (IR-150)', () => {
       await boot(reg, { [REB]: v(REB) });
       expect(npm.requested).toEqual([]);
       expect(await reg.readPinned(REB, 'dist/react-error-boundary.js')).toContain('reactVersion');
+    });
+
+    it('boot a React-only app with no request for a file, its implicit peers included', async () => {
+      // What `immediately cache-zip` carries for `{ react: '^19.0.0' }`.
+      const names = Object.keys(PLATFORM_PACKAGES) as Array<keyof typeof PLATFORM_PACKAGES>;
+      const zip = Object.fromEntries(
+        names.map((name) => [
+          bundledPackagePath(name),
+          name === 'core-js' ? npm.served.get(coreJsUrl)! : jsonCopy(PLATFORM_FILES[name]),
+        ]),
+      );
+      const index = { packages: [], pinned: names.map((name) => ({ n: name, v: v(name), path: name })) };
+      zip[bundledIndexPath()] = new TextEncoder().encode(JSON.stringify(index));
+      cdnManifest.mockResolvedValue([
+        { n: 'react', v: v('react'), d: 0 },
+        { n: 'react-dom', v: v('react-dom'), d: 0 },
+      ]);
+      const reg = registry(zip);
+      const range = '^19.0.0';
+      const presetDeps = { [REB]: v(REB), 'core-js': v('core-js'), 'react-refresh': v('react-refresh') };
+      await boot(reg, { ...presetDeps, react: range, 'react-dom': range });
+      expect([...reg.modules.keys()].sort()).toEqual([...names].sort());
+      expect(npm.requested).toEqual([]);
+      expect(cdnModule).not.toHaveBeenCalled();
+      expect(esm).not.toHaveBeenCalled();
     });
 
     it('as a tarball are read from it with no request', async () => {

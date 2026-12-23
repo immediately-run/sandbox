@@ -3,6 +3,7 @@
  */
 import { PLATFORM_PACKAGES } from '@immediately-run/transpiler';
 
+import { ModuleNotFoundError } from '../../errors/ModuleNotFound';
 import { fetchManifest, fetchModule } from '../module-registry/module-cdn';
 import { unpkgFileUrl } from '../moduleOrigins';
 import { installEvalGlobals, type BundlerHarness } from './bundlerHarness';
@@ -41,4 +42,13 @@ it("checks both React branches and runs npm's development build", async () => {
   expect(pinnedAppResult()).toEqual({ reactVersion: 'npm bytes', scheduled: true, extra: 1 });
   expect(npm.requested).toContain(reactUrl('cjs/react.development.js'));
   expect(npm.requested).toContain(reactUrl('cjs/react.production.js'));
+}, 120000);
+
+it('a file the host has no hash for is not in the package, whatever unpkg serves', async () => {
+  const unlisted = reactUrl('unlisted.js');
+  npm.served.set(unlisted, new TextEncoder().encode('evil();\n'));
+  await h.bundler.compile();
+  await expect(h.bundler.resolveAsync('react/unlisted.js', '/src/main.ts')).rejects.toBeInstanceOf(ModuleNotFoundError);
+  expect(npm.requested).not.toContain(unlisted);
+  expect(warn.mock.calls.map((c) => String(c[0])).join()).not.toContain('sdk-integrity:mismatch');
 }, 120000);

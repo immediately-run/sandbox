@@ -58,6 +58,15 @@ export function esmFallbackEntryUrl(name: string, range: string, externals: read
   return `${ESM_ORIGIN}/${name}@${range}?${ext}target=es2022`;
 }
 
+/** The exact version esm.sh serves for a range: its `package.json` redirects to that version's. */
+export async function resolveEsmVersion(name: string, range: string, fetcher: EsmFallbackFetcher): Promise<string> {
+  const { version } = JSON.parse(await fetcher(`${ESM_ORIGIN}/${name}@${range}/package.json`)) as { version?: unknown };
+  if (typeof version !== 'string' || concreteVersion(version) !== version) {
+    throw new Error(`esm.sh gives no exact version for ${name}@${range}`);
+  }
+  return version;
+}
+
 /** A specifier that points back into esm.sh (an internal chunk), vs a bare
  *  package name (`react`) that the bundler resolves. */
 export function isEsmInternal(spec: string): boolean {

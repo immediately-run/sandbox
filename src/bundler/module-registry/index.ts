@@ -39,6 +39,7 @@ import {
   nativeEsmFallbackFetcher,
   nativeEsmFallbackSubpathLoader,
   nativeEsmFallbackPackageIndexLoader,
+  resolveEsmVersion,
   resolveExactPackage,
   synthesizeEsmFallbackModule,
   withFallbackSubpathExports,
@@ -239,6 +240,8 @@ export class ModuleRegistry {
     // R3-844: with an echo context (a git-library consumer), the match runs
     // against the PRE-strip map the CLI mirrors — see `depMapsEchoMatch`.
     let resolvedFromLockset = false;
+    const covered = (name: string, version: string): boolean =>
+      pinnedHashesFor(this.hostHashes, name, version) !== undefined;
     if (lockset) {
       if (depMapsEchoMatch(sortedDeps, lockset, echo)) {
         // The echo matches the INPUT, but a lockset could still inject extra
@@ -286,14 +289,12 @@ export class ModuleRegistry {
 
     if (!resolvedFromLockset) {
       logger.debug('Fetching manifest', sortedDeps);
-      this.manifest = await this.resolveManifestGuarded(sortedDeps);
+      this.manifest = await this.resolveManifestGuarded(sortedDeps, covered);
       logger.debug('fetched manifest', this.manifest);
     }
 
     // IR-150: a package asked for at the platform's version resolves to it on both paths,
     // whatever answered, so nothing can steer the boot to a version without hashes.
-    const covered = (name: string, version: string): boolean =>
-      pinnedHashesFor(this.hostHashes, name, version) !== undefined;
     this.manifest = pinPlatformPackages(sortedDeps, this.manifest, covered);
 
     // Completeness applies to BOTH paths. A package the primary CDN drops is
@@ -362,9 +363,15 @@ export class ModuleRegistry {
    * cannot reduce to a floor (`*`, `latest`, a multi-range) is not re-pinned:
    * that dependency fails loud. A prerelease that survives the retry fails the
    * boot on the same surface `assertDependenciesResolved` uses.
+   *
+   * What the CDN says about a package pinned to the host's version is overruled before the
+   * check, so its answer for one cannot stop the boot (IR-150).
    */
-  private async resolveManifestGuarded(deps: DepMap): Promise<IResolvedDependency[]> {
-    let manifest = await fetchManifest(deps);
+  private async resolveManifestGuarded(
+    deps: DepMap,
+    covered: (name: string, version: string) => boolean,
+  ): Promise<IResolvedDependency[]> {
+    let manifest = pinPlatformPackages(deps, await fetchManifest(deps), covered);
     const offending = findUnrequestedPrereleases(deps, manifest);
     if (offending.length === 0) return manifest;
 
@@ -386,7 +393,7 @@ export class ModuleRegistry {
       );
       retry[entry.n] = floor;
     }
-    manifest = await fetchManifest(retry);
+    manifest = pinPlatformPackages(deps, await fetchManifest(retry), covered);
     const remaining = findUnrequestedPrereleases(retry, manifest);
     if (remaining.length > 0) {
       const list = remaining.map((e) => `"${e.n}"→${e.v}`).join(', ');
@@ -415,7 +422,12 @@ export class ModuleRegistry {
       const platform = Object.entries(PLATFORM_PACKAGES).find(([pkg]) => pkg === name)?.[1];
       if (platform && covered(name, platform.version) && concreteVersion(range) !== range) {
         try {
-          ({ version } = await this.resolveFallbackPackage(name, range));
+          // Either answer only says which version the range means. If the host has hashes for
+          // it, the checked copy is loaded; if not, it is the app's choice, as it always was.
+          version = await this.resolveFallbackPackage(name, range).then(
+            (resolved) => resolved.version,
+            () => resolveEsmVersion(name, range, this.esmFallbackFetcher!),
+          );
         } catch (err) {
           this.deferFailure(name, range, err);
           continue;
