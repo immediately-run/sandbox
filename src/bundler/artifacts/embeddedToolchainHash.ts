@@ -3,4 +3,4 @@
 // published tarball). Regenerated on every build (prebuild). The deploy asserts
 // this equals the hash the CLI stamps into artifact indexes (G2-8).
 
-export const EMBEDDED_TOOLCHAIN_HASH = '121130e9df9bb0e569afef5e8665b23314b511dab2dc0150557c129cc5fd4850';
+export const EMBEDDED_TOOLCHAIN_HASH = '0a67c77e29840ea658c41002d488e0b2a1b2e81c51e522776576627ec5e6d4df';

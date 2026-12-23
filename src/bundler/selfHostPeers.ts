@@ -1,4 +1,9 @@
-import { rootRuntimeDependencies, type RootPackageShape } from '@immediately-run/transpiler';
+import {
+  PLATFORM_PACKAGES,
+  rootRuntimeDependencies,
+  type DepMap,
+  type RootPackageShape,
+} from '@immediately-run/transpiler';
 
 /**
  * The SDK's peers, for a vendored SDK whose manifest does not declare them.
@@ -9,13 +14,28 @@ import { rootRuntimeDependencies, type RootPackageShape } from '@immediately-run
  * types }`, so no published self-hosted version carries `peerDependencies` (checked
  * 0.16.0 to 0.57.0, 2026-11-04; 0.93.2, 2026-11-23; 0.96.0, 2026-11-25). These are the peers every published SDK declares on npm
  * (`npm view @immediately-run/sdk@<v> peerDependencies` for 0.16.0, 0.46.0 and latest all
- * give exactly these). This is their one home in the sandbox; `selfHostPeers.test.ts` fails
- * if the installed npm SDK's peers drift from it.
+ * give react and react-dom at `^19.0.0`). This is their one home in the sandbox;
+ * `selfHostPeers.test.ts` fails if the installed npm SDK's peers drift from it. The versions
+ * are the platform's exact ones, which the host has hashes for (IR-150).
  */
 export const IMPLICIT_SDK_PEERS: Readonly<Record<string, string>> = Object.freeze({
-  react: '^19.0.0',
-  'react-dom': '^19.0.0',
+  react: PLATFORM_PACKAGES.react.version,
+  'react-dom': PLATFORM_PACKAGES['react-dom'].version,
 });
+
+/**
+ * The SDK's peers for an app that declares only one of react and react-dom. React refuses to
+ * run beside another version of react-dom, so the other one follows the app's range: held at
+ * the platform's version, it would break the app when React's next release came out.
+ */
+export function alignReactPeers(peers: DepMap, rootDependencies: DepMap): DepMap {
+  const { react, 'react-dom': reactDom } = rootDependencies;
+  return {
+    ...peers,
+    ...(react !== undefined && peers['react-dom'] !== undefined ? { 'react-dom': react } : {}),
+    ...(reactDom !== undefined && peers.react !== undefined ? { react: reactDom } : {}),
+  };
+}
 
 /**
  * The non-optional peers the vendored SDK brings into an app.

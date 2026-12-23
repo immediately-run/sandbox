@@ -2,6 +2,8 @@ import {
   assertDependenciesResolved,
   concreteVersion,
   findUnrequestedPrereleases,
+  pinPlatformPackages,
+  PLATFORM_PACKAGES,
   transformFile,
 } from '@immediately-run/transpiler';
 
@@ -15,7 +17,15 @@ import { ModuleNotFoundError } from '../../errors/ModuleNotFound';
 import { filterBuildDeps } from './build-dep';
 import { depMapsEchoMatch, locksetClosureValid, LocksetEchoContext, LocksetSection } from './lockset';
 import { ICDNModule, ICDNModuleFile, IResolvedDependency, fetchManifest, fetchModule } from './module-cdn';
-import { bundledIndexPath, bundledPackagePath, decodeBundledModule, parseBundledIndex } from './bundledPackages';
+import {
+  bundledIndexPath,
+  bundledPackagePath,
+  decodeBundledModule,
+  parseBundledIndex,
+  type BundledIndex,
+} from './bundledPackages';
+import { nativePinnedFetcher, PackageIntegrityError, PinnedPackage, type PinnedFetcher } from './pinnedPackage';
+import { pinnedHashesFor, type SdkIntegrity } from '../sdkIntegrity';
 import { SELF_HOST_BASES } from '../moduleOrigins';
 import {
   EsmFallbackFetcher,
@@ -59,7 +69,16 @@ export class ModuleRegistry {
 
   // Bundled-package index (R3-49a): `name@version` → in-zip filename. `undefined`
   // = not yet loaded; `null` = no bundle present / malformed (resolve live).
-  private bundledIndex: Map<string, string> | null | undefined = undefined;
+  private bundledIndex: BundledIndex | null | undefined = undefined;
+
+  // The host's hashes, and the packages loaded against them (IR-150). `RegistryFS` reads
+  // such a package's files through its `PinnedPackage`, so nothing reads unchecked bytes.
+  private hostHashes: SdkIntegrity | undefined;
+  private pinnedPackages = new Map<string, PinnedPackage>();
+  private pinnedFetcher: PinnedFetcher = nativePinnedFetcher;
+  // The first package whose bytes did not match. The file system reports a failed read as an
+  // absent file, so the boot asks for this before it runs anything.
+  private integrityFailure: PackageIntegrityError | undefined;
 
   // Packages the primary CDN dropped that we route through the esm.sh fallback
   // (name → requested range). Consulted in `_fetchModule` to synthesize the
@@ -107,7 +126,7 @@ export class ModuleRegistry {
   // Load the bundled-package index once from the mounted zip. Never throws: a
   // missing/unreadable/malformed index just means "no bundled packages" and every
   // dependency resolves live from the CDN exactly as before.
-  private async ensureBundledIndex(): Promise<Map<string, string> | null> {
+  private async ensureBundledIndex(): Promise<BundledIndex | null> {
     if (this.bundledIndex !== undefined) return this.bundledIndex;
     try {
       this.bundledIndex = parseBundledIndex(await this.bundler.fs.readFileAsync(bundledIndexPath()));
@@ -121,7 +140,7 @@ export class ModuleRegistry {
   // else null (→ live CDN fetch). A read/decode failure falls back to the CDN too,
   // so a corrupt bundle degrades to the old path rather than breaking the boot.
   private async _fetchBundledModule(name: string, version: string): Promise<ICDNModule | null> {
-    const relPath = (await this.ensureBundledIndex())?.get(`${name}@${version}`);
+    const relPath = (await this.ensureBundledIndex())?.packages.get(`${name}@${version}`);
     if (!relPath) return null;
     try {
       const path = bundledPackagePath(relPath);
@@ -133,6 +152,67 @@ export class ModuleRegistry {
       return module;
     } catch (err) {
       logger.warn('bundled package read failed; falling back to CDN', name, version, err);
+      return null;
+    }
+  }
+
+  /** The host's hashes, from the register-frame handshake. */
+  setHostHashes(hashes: SdkIntegrity | undefined): void {
+    this.hostHashes = hashes;
+  }
+
+  /** Test seam, like the esm.sh ones below. */
+  setPinnedFetcher(fetcher: PinnedFetcher): void {
+    this.pinnedFetcher = fetcher;
+  }
+
+  /** Throw if any package's bytes did not match the host's hashes. Asked before evaluation. */
+  assertIntegrity(): void {
+    if (this.integrityFailure) throw this.integrityFailure;
+  }
+
+  /** A checked read of one file, or undefined when the host has no hashes for the package. */
+  readPinned(name: string, rel: string): Promise<string> | undefined {
+    const read = this.pinnedPackages.get(name)?.read(rel);
+    read?.catch((err) => this.noteIntegrityFailure(err));
+    return read;
+  }
+
+  private noteIntegrityFailure(err: unknown): void {
+    if (!(err instanceof PackageIntegrityError) || this.integrityFailure) return;
+    this.integrityFailure = err;
+    console.warn(`[security] sdk-integrity:mismatch ${err.packageName}`, { mismatches: [err.file], missing: [] });
+  }
+
+  /** Load a package the host has hashes for, or return null when it has none. */
+  private async _fetchPinnedPackage(name: string, version: string): Promise<NodeModule | null> {
+    const hashes = pinnedHashesFor(this.hostHashes, name, version);
+    if (!hashes) return null;
+    const pinned = new PinnedPackage(name, version, hashes, this.pinnedFetcher);
+    let module: ICDNModule;
+    try {
+      module = await pinned.load(await this.readPinnedZipCopy(name, version));
+    } catch (err) {
+      this.noteIntegrityFailure(err);
+      throw err;
+    }
+    this.pinnedPackages.set(name, pinned);
+    const nodeModule = new NodeModule(name, version, module.f, module.m);
+    this.modules.set(name, nodeModule);
+    logger.debug('loaded package against the host hashes', name, version);
+    return nodeModule;
+  }
+
+  private async readPinnedZipCopy(name: string, version: string): Promise<Uint8Array | null> {
+    const relPath = (await this.ensureBundledIndex())?.pinned.get(`${name}@${version}`);
+    if (!relPath) return null;
+    const path = bundledPackagePath(relPath);
+    try {
+      const bytes = await this.bundler.fs.readBytesAsync(path);
+      this.bundler.fs.releaseBytes(path);
+      return bytes;
+    } catch (err) {
+      logger.warn('zip copy of a platform package is unreadable; fetching it', name, version, err);
       return null;
     }
   }
@@ -208,6 +288,14 @@ export class ModuleRegistry {
       this.manifest = await this.resolveManifestGuarded(sortedDeps);
       logger.debug('fetched manifest', this.manifest);
     }
+
+    // IR-150: a package asked for at the platform's version resolves to it on both paths,
+    // whatever answered, so nothing can steer the boot to a version without hashes.
+    this.manifest = pinPlatformPackages(
+      sortedDeps,
+      this.manifest,
+      (name, version) => pinnedHashesFor(this.hostHashes, name, version) !== undefined,
+    );
 
     // Completeness applies to BOTH paths. A package the primary CDN drops is
     // missing whether resolved live OR baked into a sidecar lockset — the CLI
@@ -331,6 +419,7 @@ export class ModuleRegistry {
         return this.fetchNodeModule(dep.n, dep.v);
       }),
     );
+    this.assertIntegrity();
     results.forEach((result, i) => {
       if (result.status === 'fulfilled') return;
       const dep = this.manifest[i];
@@ -412,6 +501,11 @@ export class ModuleRegistry {
   // transpiled entry's bare specifiers so the fixpoint loop picks them up on
   // its next pass exactly like a CDN package's import list.
   private async rescueOneUndeclared(candidate: UndeclaredImport): Promise<boolean> {
+    const platform = Object.entries(PLATFORM_PACKAGES).find(([name]) => name === candidate.name)?.[1];
+    if (platform && (await this._fetchPinnedPackage(candidate.name, platform.version))) {
+      this.manifest.push({ n: candidate.name, v: platform.version, d: 1 });
+      return true;
+    }
     let mod: NodeModule;
     try {
       mod = await this._fetchEsmFallbackModule(candidate.name, '*');
@@ -442,6 +536,8 @@ export class ModuleRegistry {
   }
 
   private async _fetchModule(name: string, version: string): Promise<NodeModule> {
+    const pinned = await this._fetchPinnedPackage(name, version);
+    if (pinned) return pinned;
     const fallbackRange = this.esmFallbacks.get(name);
     if (fallbackRange !== undefined) {
       return this._fetchEsmFallbackModule(name, fallbackRange);
@@ -559,6 +655,7 @@ export class ModuleRegistry {
       const index = await this.esmFallbackPackageIndexLoader!(name, range);
       // Another loader may have selected this package while metadata was in flight.
       if (this.modules.has(name)) return true;
+      if (await this._fetchPinnedPackage(name, index.version)) return true;
       const files = { ...index.files, 'package.json': { c: index.packageJSON, d: [], t: false } };
       // Publish through the CoW as well: the initial failed resolution may have
       // already copied directory/manifest absence into the writable layer.

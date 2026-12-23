@@ -56,7 +56,7 @@ import { Preset } from './presets/Preset';
 import { getPreset } from './presets/registry';
 import { emitPerfMarker } from './perfMarkers';
 import { SELF_HOST_BASES } from './moduleOrigins';
-import { sdkPeerDependencies } from './selfHostPeers';
+import { alignReactPeers, sdkPeerDependencies } from './selfHostPeers';
 import { retryFetch, registerImmutableUrlPrefix } from '../utils/fetch';
 import { basename, dirname } from '../utils/path';
 import { FrontmatterParseResult, parseFrontmatter } from '@immediately-run/transpiler';
@@ -727,7 +727,7 @@ export class Bundler {
       browserExcluded.size
         ? Object.fromEntries(Object.entries(deps).filter(([name]) => !browserExcluded.has(name)))
         : deps;
-    let dependencies = withoutExcluded({ ...sdkPeers, ...rootDependencies });
+    let dependencies = withoutExcluded({ ...alignReactPeers(sdkPeers, rootDependencies), ...rootDependencies });
     if (Object.keys(dependencies).length > 0) {
       // R3-844: the lockset echo the CLI writes mirrors the PRE-strip input —
       // `computeInputDepMap` over the root runtime deps, git-form entries
@@ -1656,6 +1656,7 @@ export class Bundler {
    *  before the initial compile. Undefined → verification skipped (not wired). */
   setSdkIntegrity(integrity: SdkIntegrity | undefined): void {
     this.sdkIntegrity = integrity;
+    this.moduleRegistry.setHostHashes(integrity);
   }
 
   /** The §5.2 dirty set, set from IInitConfig before the initial compile.
@@ -2276,8 +2277,14 @@ export class Bundler {
     logger.debug('Resolved entrypoint:', resolvedEntryPoint);
 
     // Transform entrypoint and deps
-    const entryModule = await this.transformModule(resolvedEntryPoint);
-    await this.moduleFinishedPromise(resolvedEntryPoint);
+    let entryModule: Module;
+    try {
+      entryModule = await this.transformModule(resolvedEntryPoint);
+      await this.moduleFinishedPromise(resolvedEntryPoint);
+    } finally {
+      // A refused file reads as absent, so name the refusal, not the import that missed it.
+      this.moduleRegistry.assertIntegrity();
+    }
     logger.debug('Bundling finished, manifest:');
     logger.debug(this.modules);
 
@@ -2344,6 +2351,9 @@ export class Bundler {
     // ir.transpile (R3-46): the babel transform pass is complete and the compiled
     // module graph has been forwarded. moduleCount is the size of that graph.
     emitPerfMarker(this.messageBus, 'ir.transpile', { moduleCount: this.modules.size });
+
+    // Side-effect imports and the runtimes load after the entry's own check.
+    this.moduleRegistry.assertIntegrity();
 
     return () => {
       // Evaluate

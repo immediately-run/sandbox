@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { transformFile, TRANSPILER_VERSION } from '@immediately-run/transpiler';
 
 import { createBundlerHarness, type BundlerHarness } from '../testHarness/bundlerHarness';
+import { recordedSdkZip, SELFHOST_INDEX_PATH as INDEX_PATH } from '../testHarness/recordedSdkZip';
 import { SelfHostResolutionError } from '../registryResolvedModules';
 import { EMBEDDED_TOOLCHAIN_HASH } from './embeddedToolchainHash';
 
@@ -22,9 +23,7 @@ import { EMBEDDED_TOOLCHAIN_HASH } from './embeddedToolchainHash';
 // vouched for. Every other miss is a live transpile, never a distrust.
 
 const FIXTURE_DIR = join(__dirname, 'fixtures', 'selfhost-sdk-0.93.0');
-const ZIP: Record<string, string> = JSON.parse(readFileSync(join(FIXTURE_DIR, 'zip-entries.json'), 'utf8'));
 const PIN: Record<string, string> = JSON.parse(readFileSync(join(FIXTURE_DIR, 'host-pin.json'), 'utf8'));
-const INDEX_PATH = '.immediately.run/selfhost/index.json';
 const BUNDLE_PATH = '.immediately.run/selfhost/@immediately-run/sdk/0.93.0/bundle.json';
 const SDK = '/node_modules/@immediately-run/sdk';
 const MODULE_FILES = ['RoutingSpec.js', 'chunk-VHAA22YE.js', 'version.js'];
@@ -36,6 +35,7 @@ const withIndex = (zip: Zip, edit: (ix: any) => void): Zip => {
   edit(ix);
   return { ...zip, [INDEX_PATH]: JSON.stringify(ix) };
 };
+const ZIP = recordedSdkZip();
 const compileOf = (rel: string) => ZIP[`.immediately.run/${index(ZIP).modules['@immediately-run/sdk'].files[rel].out}`];
 
 const appFixture = (zip: Zip, sdkRange = '0.93.0'): Record<string, string> => ({

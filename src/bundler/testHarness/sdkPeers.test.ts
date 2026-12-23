@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { PLATFORM_CORE_JS_VERSION } from '@immediately-run/transpiler';
+import { PLATFORM_PACKAGES } from '@immediately-run/transpiler';
 
 import { SandpackLogLevel, setLogLevel } from '../../utils/logger';
 import { MANIFEST_SIDECAR_PATH, underAppRoot } from '../../fsLayout';
@@ -59,11 +59,11 @@ describe('R3-1318 — the implicit SDK brings its peers', () => {
     return sent;
   }
 
-  it('(a) the self-host manifest and a root declaring only jose (baton) send react and react-dom at ^19.0.0', async () => {
+  it('(a) the self-host manifest and a root declaring only jose (baton) send react and react-dom at the platform versions', async () => {
     const sent = await depsSentToCdn({ dependencies: { jose: '^6.2.12' } });
     expect(sent?.jose).toBe('^6.2.12');
-    expect(sent?.react).toBe('^19.0.0');
-    expect(sent?.['react-dom']).toBe('^19.0.0');
+    expect(sent?.react).toBe(PLATFORM_PACKAGES.react.version);
+    expect(sent?.['react-dom']).toBe(PLATFORM_PACKAGES.react.version);
   });
 
   it('(b) a vendored manifest that declares peerDependencies wins over IMPLICIT_SDK_PEERS', async () => {
@@ -74,10 +74,10 @@ describe('R3-1318 — the implicit SDK brings its peers', () => {
     expect(sent?.['react-dom']).toBeUndefined();
   });
 
-  it("(c) a root declaring react keeps its own range over the SDK's", async () => {
+  it("(c) a root declaring react keeps its own range over the SDK's, and react-dom follows it", async () => {
     const sent = await depsSentToCdn({ dependencies: { react: '^18.3.0' } });
     expect(sent?.react).toBe('^18.3.0');
-    expect(sent?.['react-dom']).toBe('^19.0.0');
+    expect(sent?.['react-dom']).toBe('^18.3.0');
   });
 
   it("(c) the root's range also wins over a manifest-declared peer", async () => {
@@ -90,8 +90,8 @@ describe('R3-1318 — the implicit SDK brings its peers', () => {
   it('a manifest with no dependencies key still queries the CDN with the peers', async () => {
     const sent = await depsSentToCdn({});
     expect(sent).toBeDefined();
-    expect(sent?.react).toBe('^19.0.0');
-    expect(sent?.['react-dom']).toBe('^19.0.0');
+    expect(sent?.react).toBe(PLATFORM_PACKAGES.react.version);
+    expect(sent?.['react-dom']).toBe(PLATFORM_PACKAGES.react.version);
   });
 
   it("a git library's differing react range is reported as losing to the SDK's implicit peer, not an app pin", async () => {
@@ -101,9 +101,9 @@ describe('R3-1318 — the implicit SDK brings its peers', () => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       const sent = await depsSentToCdn({ dependencies: { jose: '^6.2.12' } });
-      expect(sent?.react).toBe('^19.0.0');
+      expect(sent?.react).toBe(PLATFORM_PACKAGES.react.version);
       const said = warn.mock.calls.map((c) => String(c[0])).find((m) => m.includes("Git-library '@scope/lib'"));
-      expect(said).toContain("the SDK's implicit peer react@^19.0.0");
+      expect(said).toContain(`the SDK's implicit peer react@${PLATFORM_PACKAGES.react.version}`);
       expect(said).not.toContain('the app pins');
     } finally {
       warn.mockRestore();
@@ -203,7 +203,7 @@ describe('R3-1318 — SDK peers and the sidecar lockset', () => {
   it('omnibox (declares react, not react-dom) skips the lockset and resolves react-dom through /dep_tree/', async () => {
     const { usedLockset, liveInput, manifest } = await boot(OMNIBOX_PKG, OMNIBOX_SIDECAR);
     expect(usedLockset).toBe(false);
-    expect(liveInput?.['react-dom']).toBe('^19.0.0');
+    expect(liveInput?.['react-dom']).toBe('^19.2.5');
     expect(liveInput?.react).toBe('^19.2.5');
     expect(manifest.some((r) => r.n === 'react-dom')).toBe(true);
   });
@@ -215,13 +215,15 @@ describe('R3-1318 — SDK peers and the sidecar lockset', () => {
       lockset: { dependencies: Record<string, string>; resolved: Resolved[] };
     };
     sidecar.lockset.dependencies['react-dom'] = '^19.2.5';
-    // The recording predates R3-1399's platform core-js pin, and a CLI writing it today
-    // echoes the current one; left at the recorded pin the echo mismatches for a
-    // reason this case is not about.
-    sidecar.lockset.dependencies['core-js'] = PLATFORM_CORE_JS_VERSION;
-    sidecar.lockset.resolved = sidecar.lockset.resolved.map((r) =>
-      r.n === 'core-js' ? { ...r, v: PLATFORM_CORE_JS_VERSION } : r,
-    );
+    // The recording predates the platform's exact versions (R3-1399, IR-150), and a CLI
+    // writing it today echoes those; left as recorded, the echo mismatches for a reason this
+    // case is not about.
+    const platform = ['core-js', 'react-error-boundary', 'react-refresh'] as const;
+    for (const name of platform) sidecar.lockset.dependencies[name] = PLATFORM_PACKAGES[name].version;
+    sidecar.lockset.resolved = sidecar.lockset.resolved.map((r) => {
+      const name = platform.find((n) => n === r.n);
+      return name ? { ...r, v: PLATFORM_PACKAGES[name].version } : r;
+    });
     sidecar.lockset.resolved.push({ n: 'react-dom', v: '19.2.5', d: 0 }, { n: 'scheduler', v: '0.27.0', d: 1 });
     const pkg = { peerDependencies: { ...OMNIBOX_PKG.peerDependencies, 'react-dom': '^19.2.5' } };
 
