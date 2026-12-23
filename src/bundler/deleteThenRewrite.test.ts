@@ -2,8 +2,8 @@ import { fs } from '@zenfs/core';
 import { underAppRoot } from '../fsLayout';
 import { createBundlerHarness, installEvalGlobals, type BundlerHarness } from './testHarness/bundlerHarness';
 
-// The 2026-12-23 field-test shape: an in-browser agent deleted `src/components/Nav.tsx`
-// BEFORE it rewrote `src/App.tsx` without that import. The preview showed
+// The 2026-12-23 field-test shape: an in-browser agent deleted the app's Nav component
+// BEFORE it rewrote the app's App.tsx without that import. The preview showed
 // "Cannot find module '/app/src/components/Nav' from '/app/src/App.tsx'" and stayed on it
 // after the rewrite, until a full reload. Two faults stacked:
 //   1. A module reset by an edit kept its PREVIOUS compile's dependency set, and

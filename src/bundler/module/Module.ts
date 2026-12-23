@@ -104,7 +104,7 @@ export class Module {
     // module reset by an edit kept its previous compile's set, and `_transformModule`
     // walks `dependencies` after compiling — so an import the edit removed was still
     // resolved. When the removed import's file had been deleted (an agent deletes
-    // `Nav.tsx`, then rewrites `App.tsx` without it), that resolve threw
+    // Nav.tsx, then rewrites App.tsx without it), that resolve threw
     // "Cannot find module" on every recompile and the preview never recovered.
     this.dependencies.clear();
     this.dependencyMap.clear();
