@@ -107,7 +107,7 @@ class SandpackInstance {
   /** Refuses a working-tree `fs-change` batch this frame has already applied, so a
    *  re-announcement recompiles nothing. Owns its own memory — see `FsChangeGate`. */
   private fsChangeGate = new FsChangeGate();
-  /** Announces each batch this frame rebuilds for. The discovery global publishes it, so the
+  /** Announces each working-tree batch this frame rebuilds for. The discovery global publishes it, so the
    *  SDK can re-read a file no module imports, such as the author token file. */
   private filesChanged = new FilesChangedAnnouncer(logger.error);
   // The repo's Port-backed fs (mounted at /app); kept so it can also be
