@@ -63,6 +63,12 @@ describe('frontmatter through transpiler 0.10.0 (R3-1349)', () => {
     expect(warn).not.toHaveBeenCalled();
   });
 
+  it('extractMetadata: an error that is not a rejected block is logged and writes no row, so the scan goes on', () => {
+    const unreadable = { path: '/app/content/unread.mdx', code: undefined as unknown as string };
+    expect(extractMetadata(unreadable)).toBeNull();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('/app/content/unread.mdx'), expect.any(TypeError));
+  });
+
   it('extractMetadata: the quoted starter parses to its layout role and nav', () => {
     expect(extractMetadata({ path: '/app/content/_layouts/hero.mdx', code: QUOTED })?.data).toMatchObject({
       layoutRole: 'root',
