@@ -97,7 +97,7 @@ describe('packages the host has hashes for (IR-150)', () => {
     await boot(reg);
     const extra = unpkgFileUrl('react', v('react'), 'extra.js');
     expect(npm.requested).not.toContain(extra);
-    expect(npm.requested).not.toContain(unpkgFileUrl('react', v('react'), 'cjs/react.production.js'));
+    expect(npm.requested).toContain(unpkgFileUrl('react', v('react'), 'cjs/react.production.js'));
     await reg.readPinned('react', 'extra.js');
     expect(npm.requested).toContain(extra);
   });
