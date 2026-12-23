@@ -1,3 +1,5 @@
+import { concreteVersion } from '@immediately-run/transpiler';
+
 import { ESM_ORIGIN, unpkgFileUrl } from '../moduleOrigins';
 import { ICDNModule } from './module-cdn';
 import { retryFetch } from '../../utils/fetch';
@@ -294,7 +296,10 @@ export type EsmFallbackSubpathLoader = (name: string, range: string, subpath: st
 // dropped so the next materialization re-probes.
 const exactVersions = new Map<string, Promise<{ version: string; packageJSON: string }>>();
 
-async function resolveExactPackage(name: string, range: string): Promise<{ version: string; packageJSON: string }> {
+export async function resolveExactPackage(
+  name: string,
+  range: string,
+): Promise<{ version: string; packageJSON: string }> {
   const key = `${name}@${range}`;
   let promise = exactVersions.get(key);
   if (!promise) {
@@ -309,6 +314,8 @@ async function resolveExactPackage(name: string, range: string): Promise<{ versi
       const pkg = JSON.parse(packageJSON) as { version?: string };
       if (typeof pkg.version !== 'string' || !pkg.version)
         throw new Error(`unpkg package.json for ${name}@${range} carries no version`);
+      if (concreteVersion(pkg.version) !== pkg.version)
+        throw new Error(`unpkg package.json for ${name}@${range} carries a non-exact version`);
       return { version: pkg.version, packageJSON };
     })();
     exactVersions.set(key, promise);

@@ -2,14 +2,6 @@ import { ITranspilationContext, ITranspilationResult, Transformer } from '../Tra
 import { scanCjsModule } from './scan';
 
 /**
- * The half React's packages never run here: `NODE_ENV` is always `development` (module/eval.ts).
- * Its require is left out of the graph, so a page does not download React's production build
- * beside the development one. The code itself is not changed.
- */
-const PRODUCTION_BRANCH =
-  /\bif\s*\(\s*process\.env\.NODE_ENV\s*===\s*(['"])production\1\s*\)\s*\{[^{}]*\}\s*(?=else\b)/g;
-
-/**
  * Pass-through transformer for CommonJS `/node_modules` sources.
  *
  * Published npm packages are browser-ready, and the Sandpack CDN serves only
@@ -32,7 +24,7 @@ export class RawCjsTransformer extends Transformer {
   }
 
   async transform(ctx: ITranspilationContext): Promise<ITranspilationResult> {
-    const { requires } = scanCjsModule(ctx.code.replace(PRODUCTION_BRANCH, ''));
+    const { requires } = scanCjsModule(ctx.code);
     return { code: ctx.code, dependencies: new Set(requires) };
   }
 }

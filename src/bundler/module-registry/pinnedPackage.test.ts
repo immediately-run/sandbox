@@ -29,11 +29,13 @@ describe('packages the host has hashes for (IR-150)', () => {
   let npm: PinnedFixture;
   let warn: jest.SpyInstance;
   let esm: jest.Mock;
+  let resolveFallback: jest.Mock;
 
   beforeEach(async () => {
     npm = await pinnedFixture();
     warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
     esm = jest.fn(async () => 'export default {};\n');
+    resolveFallback = jest.fn();
     cdnManifest.mockReset().mockResolvedValue([]);
     cdnModule.mockReset().mockResolvedValue(CDN_FORM);
   });
@@ -53,7 +55,7 @@ describe('packages the host has hashes for (IR-150)', () => {
         releaseBytes: () => {},
       },
     } as unknown as Bundler;
-    const reg = new ModuleRegistry(bundler, esm);
+    const reg = new ModuleRegistry(bundler, esm, undefined, undefined, resolveFallback);
     reg.setHostHashes(hashes);
     reg.setPinnedFetcher(npm.fetcher);
     return reg;
@@ -109,6 +111,27 @@ describe('packages the host has hashes for (IR-150)', () => {
     await boot(reg);
     expect(reg.modules.get('react')?.version).toBe(v('react'));
     expect(reg.modules.get('scheduler')?.version).toBe(v('scheduler'));
+  });
+
+  it('preloads checked copies when a fallback range resolves to platform react-dom', async () => {
+    resolveFallback.mockResolvedValue({ version: v('react-dom') });
+    const reg = registry();
+    await boot(reg, { 'react-dom': '^19.0.0' });
+    expect(resolveFallback).toHaveBeenCalledWith('react-dom', '^19.0.0');
+    expect(reg.modules.get('react-dom')?.version).toBe(v('react-dom'));
+    expect(reg.modules.get('scheduler')?.version).toBe(v('scheduler'));
+    expect(reg.hasEsmFallback('react-dom')).toBe(false);
+    expect(esm).not.toHaveBeenCalled();
+    expect(npm.requested).toContain(unpkgFileUrl('react-dom', v('react-dom'), 'package.json'));
+  });
+
+  it('uses the exact resolved version in the ordinary esm.sh fallback', async () => {
+    resolveFallback.mockResolvedValue({ version: '18.3.1' });
+    const reg = registry();
+    await boot(reg, { react: '^18.0.0' });
+    expect(esm).toHaveBeenCalledWith(expect.stringContaining('/react@18.3.1?'));
+    expect(reg.modules.get('react')?.version).toBe('18.3.1');
+    expect(npm.requested).toEqual([]);
   });
 
   it.each([
@@ -178,12 +201,17 @@ describe('packages the host has hashes for (IR-150)', () => {
       expect(mismatchEvents()).toEqual([`[security] sdk-integrity:mismatch ${name}`]);
     });
 
-    it('fetch a file the copy lacks, and all of them when it does not parse', async () => {
+    it('fetches a file a valid copy does not carry', async () => {
       const { 'package.json': manifest } = PLATFORM_FILES[REB];
       await boot(registry(zipWith(REB, jsonCopy({ 'package.json': manifest }))), { [REB]: v(REB) });
       expect(npm.requested).toEqual([rebUrl]);
-      await boot(registry(zipWith(REB, new TextEncoder().encode('{'))), { [REB]: v(REB) });
-      expect(npm.requested).toContain(unpkgFileUrl(REB, v(REB), 'package.json'));
+    });
+
+    it('refuses to boot when an indexed copy cannot be parsed', async () => {
+      const reg = registry(zipWith(REB, oneByteChanged(jsonCopy(PLATFORM_FILES[REB]))));
+      await expect(boot(reg, { [REB]: v(REB) })).rejects.toThrow('failed integrity verification (zip copy)');
+      expect(mismatchEvents()).toEqual([`[security] sdk-integrity:mismatch ${REB}`]);
+      expect(npm.requested).toEqual([]);
     });
 
     it("ignore an older zip's copy, which has the CDN's form", async () => {

@@ -5,6 +5,8 @@ import {
   type RootPackageShape,
 } from '@immediately-run/transpiler';
 
+import { parseGitDependency } from './gitDependency';
+
 /**
  * The SDK's peers, for a vendored SDK whose manifest does not declare them.
  *
@@ -30,10 +32,15 @@ export const IMPLICIT_SDK_PEERS: Readonly<Record<string, string>> = Object.freez
  */
 export function alignReactPeers(peers: DepMap, rootDependencies: DepMap): DepMap {
   const { react, 'react-dom': reactDom } = rootDependencies;
+  const isRegistry = (value: string): boolean => !parseGitDependency(value) && !/[:/\\]/.test(value);
   return {
     ...peers,
-    ...(react !== undefined && peers['react-dom'] !== undefined ? { 'react-dom': react } : {}),
-    ...(reactDom !== undefined && peers.react !== undefined ? { react: reactDom } : {}),
+    ...(react && reactDom === undefined && peers['react-dom'] !== undefined && isRegistry(react)
+      ? { 'react-dom': react }
+      : {}),
+    ...(reactDom && react === undefined && peers.react !== undefined && isRegistry(reactDom)
+      ? { react: reactDom }
+      : {}),
   };
 }
 

@@ -40,13 +40,15 @@ export class PackageIntegrityError extends SelfHostResolutionError {
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 
-/** The files of a zip-carried copy, or none when it does not parse. */
-const zipFiles = (bytes: Uint8Array): Record<string, unknown> => {
+const zipFiles = (bytes: Uint8Array): Record<string, string> | null => {
   try {
-    const parsed = JSON.parse(decoder.decode(bytes)) as { schemaVersion?: unknown; files?: unknown } | null;
-    return parsed?.schemaVersion === 1 && typeof parsed.files === 'object' ? { ...parsed.files } : {};
+    const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    const files = parsed?.files;
+    if (parsed?.schemaVersion !== 1 || !files || typeof files !== 'object' || Array.isArray(files)) return null;
+    if (!Object.values(files).every((content) => typeof content === 'string')) return null;
+    return files;
   } catch {
-    return {};
+    return null;
   }
 };
 
@@ -76,8 +78,10 @@ export class PinnedPackage {
       this.carried = await unpackNpmTarball(bytes);
       this.tarball = true;
     } else if (zipCopy) {
-      for (const [rel, content] of Object.entries(zipFiles(zipCopy))) {
-        if (typeof content === 'string') this.carried.set(rel, encoder.encode(content));
+      const files = zipFiles(zipCopy);
+      if (!files) throw new PackageIntegrityError(this.name, this.version, 'zip copy');
+      for (const [rel, content] of Object.entries(files)) {
+        this.carried.set(rel, encoder.encode(content));
       }
     }
     const rels = this.tarball ? [...this.carried.keys()] : Object.keys(this.hashes);

@@ -127,7 +127,7 @@ describe('RawCjsTransformer', () => {
     expect([...result.dependencies]).toEqual(['react', 'scheduler']);
   });
 
-  it("leaves the require of React's production build out of the graph, and the code unchanged", async () => {
+  it('collects dependencies from both environment branches without rewriting the code', async () => {
     const code =
       "'use strict';\nfunction checkDCE() {}\nif (process.env.NODE_ENV === 'production') {\n  checkDCE();\n" +
       "  module.exports = require('./cjs/react-dom-client.production.js');\n} else {\n" +
@@ -138,7 +138,10 @@ describe('RawCjsTransformer', () => {
     });
     if (!('dependencies' in result)) throw new Error('expected a transpilation result, got a BundlerError');
     expect(result.code).toBe(code);
-    expect([...result.dependencies]).toEqual(['./cjs/react-dom-client.development.js']);
+    expect([...result.dependencies]).toEqual([
+      './cjs/react-dom-client.production.js',
+      './cjs/react-dom-client.development.js',
+    ]);
   });
 
   it('keeps a require in a production branch that has no else, or holds more than one block', async () => {

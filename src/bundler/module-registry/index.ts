@@ -39,6 +39,7 @@ import {
   nativeEsmFallbackFetcher,
   nativeEsmFallbackSubpathLoader,
   nativeEsmFallbackPackageIndexLoader,
+  resolveExactPackage,
   synthesizeEsmFallbackModule,
   withFallbackSubpathExports,
 } from './esm-fallback';
@@ -119,6 +120,7 @@ export class ModuleRegistry {
     private esmFallbackFetcher: EsmFallbackFetcher | null = nativeEsmFallbackFetcher,
     private esmFallbackSubpathLoader: EsmFallbackSubpathLoader | null = nativeEsmFallbackSubpathLoader,
     private esmFallbackPackageIndexLoader: EsmFallbackPackageIndexLoader | null = nativeEsmFallbackPackageIndexLoader,
+    private resolveFallbackPackage: typeof resolveExactPackage = resolveExactPackage,
   ) {
     this.bundler = bundler;
   }
@@ -211,9 +213,8 @@ export class ModuleRegistry {
       const bytes = await this.bundler.fs.readBytesAsync(path);
       this.bundler.fs.releaseBytes(path);
       return bytes;
-    } catch (err) {
-      logger.warn('zip copy of a platform package is unreadable; fetching it', name, version, err);
-      return null;
+    } catch {
+      throw new PackageIntegrityError(name, version, 'zip copy');
     }
   }
 
@@ -291,11 +292,9 @@ export class ModuleRegistry {
 
     // IR-150: a package asked for at the platform's version resolves to it on both paths,
     // whatever answered, so nothing can steer the boot to a version without hashes.
-    this.manifest = pinPlatformPackages(
-      sortedDeps,
-      this.manifest,
-      (name, version) => pinnedHashesFor(this.hostHashes, name, version) !== undefined,
-    );
+    const covered = (name: string, version: string): boolean =>
+      pinnedHashesFor(this.hostHashes, name, version) !== undefined;
+    this.manifest = pinPlatformPackages(sortedDeps, this.manifest, covered);
 
     // Completeness applies to BOTH paths. A package the primary CDN drops is
     // missing whether resolved live OR baked into a sidecar lockset — the CLI
@@ -305,13 +304,16 @@ export class ModuleRegistry {
     // MISSING ones) won't catch it. Register esm.sh fallbacks (no-op when
     // disabled) then guard, so a dropped dep surfaces the clear error rather than
     // a cryptic undefined import — on either path.
-    this.registerEsmFallbacks(sortedDeps);
+    if (await this.registerEsmFallbacks(sortedDeps, covered)) {
+      // A fallback range can now select platform react-dom, pulling in pinned scheduler.
+      this.manifest = pinPlatformPackages(sortedDeps, this.manifest, covered);
+    }
     // R3-1383: a declared package still missing (the fallback is off) is deferred, not
     // thrown. The message is the shared guard's own, so the import fails with the words the
     // boot used to show.
     const resolvedNames = new Set(this.manifest.map((dep) => dep.n));
     for (const [name, range] of Object.entries(sortedDeps)) {
-      if (resolvedNames.has(name)) continue;
+      if (resolvedNames.has(name) || this.deferredFailures.has(name)) continue;
       try {
         assertDependenciesResolved({ [name]: range }, this.manifest);
       } catch (err) {
@@ -400,15 +402,35 @@ export class ModuleRegistry {
   // For every requested top-level dep the primary CDN silently dropped, register
   // an esm.sh fallback and append a manifest entry so `preloadModules` fetches
   // it. No-op when the fallback is disabled (`esmFallbackLoader === null`).
-  private registerEsmFallbacks(requested: DepMap): void {
-    if (!this.esmFallbackFetcher) return;
+  private async registerEsmFallbacks(
+    requested: DepMap,
+    covered: (name: string, version: string) => boolean,
+  ): Promise<boolean> {
+    if (!this.esmFallbackFetcher) return false;
     const resolved = new Set(this.manifest.map((dep) => dep.n));
+    let selectedPinned = false;
     for (const [name, range] of Object.entries(requested)) {
       if (resolved.has(name)) continue;
-      this.esmFallbacks.set(name, range);
-      this.manifest.push({ n: name, v: range, d: 0 });
+      let version = range;
+      const platform = Object.entries(PLATFORM_PACKAGES).find(([pkg]) => pkg === name)?.[1];
+      if (platform && covered(name, platform.version) && concreteVersion(range) !== range) {
+        try {
+          ({ version } = await this.resolveFallbackPackage(name, range));
+        } catch (err) {
+          this.deferFailure(name, range, err);
+          continue;
+        }
+        if (covered(name, version)) {
+          this.manifest.push({ n: name, v: version, d: 0 });
+          selectedPinned = true;
+          continue;
+        }
+      }
+      this.esmFallbacks.set(name, version);
+      this.manifest.push({ n: name, v: version, d: 0 });
       logger.warn(`Primary CDN did not resolve "${name}@${range}"; routing through the esm.sh fallback`);
     }
+    return selectedPinned;
   }
 
   async preloadModules(): Promise<void> {

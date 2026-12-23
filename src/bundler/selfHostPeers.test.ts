@@ -66,6 +66,12 @@ describe('alignReactPeers', () => {
     expect(alignReactPeers(peers, { 'react-dom': '^19.2.0' }).react).toBe('^19.2.0');
   });
 
+  it('does not copy a non-registry reference to the sibling peer', () => {
+    expect(alignReactPeers(peers, { react: 'github:org/react#main' })).toEqual(peers);
+    expect(alignReactPeers(peers, { 'react-dom': 'org/react-dom#main' })).toEqual(peers);
+    expect(alignReactPeers(peers, { react: 'file:../react' })).toEqual(peers);
+  });
+
   it('adds no peer the SDK does not have', () => {
     expect(alignReactPeers({ react: '^20.0.0' }, { react: '^18.0.0' })).toEqual({ react: '^20.0.0' });
   });

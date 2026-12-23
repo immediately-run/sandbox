@@ -1,13 +1,14 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { SELFHOST_INDEX_PATH } from '@immediately-run/platform-constants';
 import { TRANSPILER_VERSION } from '@immediately-run/transpiler';
 
 import { EMBEDDED_TOOLCHAIN_HASH } from '../artifacts/embeddedToolchainHash';
 
 const RECORDING = join(__dirname, '..', 'artifacts', 'fixtures', 'selfhost-sdk-0.93.0', 'zip-entries.json');
 
-export const SELFHOST_INDEX_PATH = '.immediately.run/selfhost/index.json';
+export { SELFHOST_INDEX_PATH };
 
 /**
  * The CLI's recorded SDK section of a cache zip. Its compiles are accepted only under the

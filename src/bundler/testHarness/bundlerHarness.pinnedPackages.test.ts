@@ -36,9 +36,9 @@ afterAll(async () => {
   restore();
 });
 
-it("runs npm's own files, without React's production build", async () => {
+it("checks both React branches and runs npm's development build", async () => {
   ((await h.bundler.compile()) as () => unknown)();
   expect(pinnedAppResult()).toEqual({ reactVersion: 'npm bytes', scheduled: true, extra: 1 });
   expect(npm.requested).toContain(reactUrl('cjs/react.development.js'));
-  expect(npm.requested).not.toContain(reactUrl('cjs/react.production.js'));
+  expect(npm.requested).toContain(reactUrl('cjs/react.production.js'));
 }, 120000);
