@@ -2,10 +2,11 @@
  * R3-1383 [harness] — a declared dependency that fails to load fails the IMPORT, not the boot.
  *
  * The live case: dibber declares `csv-parse` for its CLI. The primary CDN dropped
- * `csv-parse@^7.0.3`, and its esm.sh build spans an internal chunk, which the single-module
- * fallback refuses. The README page never imports it, yet the whole boot failed. Driven
- * through the real registry, the real esm.sh chunk check and the real resolver, with only the
- * CDN and the esm.sh fetch replaced.
+ * `csv-parse@^7.0.3`, and its esm.sh fallback failed (then: an internal chunk the fallback
+ * refused; since the fallback follows chunks, here: a chunk esm.sh answers 404 for). The
+ * README page never imports it, yet the whole boot failed. Driven through the real registry,
+ * the real esm.sh graph walk and the real resolver, with only the CDN and the esm.sh fetch
+ * replaced.
  */
 import { underAppRoot } from '../../fsLayout';
 import { createBundlerHarness, type BundlerHarness } from './bundlerHarness';
@@ -33,7 +34,7 @@ const FIXTURE = {
   'src/importsSubpath.ts': "import { parse } from 'csv-parse/sync';\nexport default parse;\n",
 };
 
-// What esm.sh answers for csv-parse today: an entry that re-exports an internal chunk.
+// csv-parse's esm.sh entry re-exports an internal chunk; the replaced fetch answers 404 for it.
 const MULTI_CHUNK_ENTRY = 'export * from "/csv-parse@7.0.3/X-ZUBpbW1lZGlhdGVseS1ydW4vc2Rr/es2022/csv-parse.mjs";\n';
 
 /** Evaluate a compiled CommonJS module, returning what it threw. */
@@ -66,7 +67,10 @@ beforeEach(() => {
   mockedFetchModule.mockReset();
   mockedFetchManifest.mockResolvedValue([]); // the primary CDN drops csv-parse
   mockedFetchModule.mockResolvedValue({ f: {}, m: [] });
-  h.bundler.moduleRegistry.setEsmFallbackFetcher(async () => MULTI_CHUNK_ENTRY);
+  h.bundler.moduleRegistry.setEsmFallbackFetcher(async (url) => {
+    if (url.includes('/es2022/')) throw new Error(`HTTP 404 fetching ${url}`);
+    return MULTI_CHUNK_ENTRY;
+  });
   warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
 });
 
@@ -102,7 +106,7 @@ describe('R3-1383 — a failed declared dependency is deferred to its import', (
     const warnings = warn.mock.calls.map((c) => c.join(' ')).filter((m) => m.includes('could not be loaded'));
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain('"csv-parse@^7.0.3"');
-    expect(warnings[0]).toContain('internal chunk');
+    expect(warnings[0]).toContain('could not be fetched: HTTP 404');
   }, 60000);
 
   it.each([
@@ -119,7 +123,7 @@ describe('R3-1383 — a failed declared dependency is deferred to its import', (
       expect(err?.message).toMatch(
         /^Could not resolve "csv-parse@\^7\.0\.3" from the package CDN, and the esm\.sh fallback/,
       );
-      expect(err?.message).toContain('internal chunk');
+      expect(err?.message).toContain('could not be fetched: HTTP 404');
     },
     60000,
   );
