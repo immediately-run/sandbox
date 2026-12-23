@@ -462,8 +462,7 @@ class SandpackInstance {
         // The decision AND its memory live in the gate, deliberately: an adversarial
         // review of the first version of this change gutted these lines (verdict
         // computed, discarded) and the whole suite stayed green, because only the pure
-        // function was tested and `handleParentMessage` is unreachable from a test
-        // (`window['sandpack'] = new SandpackInstance()` at module scope). Keeping the
+        // function was tested. `fsChangeFrame.test.ts` now drives this handler. Keeping the
         // state in the gate makes the admission a unit under test; what is left here
         // is a call whose removal is visible.
         //

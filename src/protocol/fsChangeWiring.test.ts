@@ -1,16 +1,15 @@
 // A WIRING guard for the working-tree `fs-change` admission.
 //
-// `FsChangeGate` is unit-tested next door, but the frame that calls it lives on
-// `SandpackInstance`, which is constructed at module scope
-// (`window['sandpack'] = new SandpackInstance()`) and cannot be driven from a test.
-// An adversarial review exploited exactly that: it gutted the handler's admission —
+// `FsChangeGate` is unit-tested next door, but the frame that calls it is
+// `SandpackInstance`. `fsChangeFrame.test.ts` drives that with a stand-in bundler; this
+// file checks the lines that connect the real one. An adversarial review exploited exactly that: it gutted the handler's admission —
 // leaving the gate correct and simply not consulted — and the ENTIRE suite stayed
 // green, restoring in full the production recompile loop the gate exists to stop
 // (~7 full compiles/sec in a live preview, from one keystroke).
 //
 // So the call site is asserted against the source text, the way this repo already
 // asserts the served CSP (`security/m3Csp.test.ts`). It is a coarse instrument, but
-// the alternative measured here is zero coverage of the only line that ships.
+// it covers the real bundler and scheduler calls, which the stand-in cannot.
 import { readFileSync } from 'fs';
 import { join } from 'path';
 

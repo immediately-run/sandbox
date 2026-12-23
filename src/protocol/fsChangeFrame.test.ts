@@ -46,7 +46,7 @@ describe('a host fs-change reaches onFilesChanged through the real frame', () =>
       globalThis as unknown as { __immediatelyRun__: { onFilesChanged: OnFilesChanged } }
     ).__immediatelyRun__);
     const port = { start: jest.fn(), close: jest.fn() } as unknown as MessagePort;
-    fromParent({ type: 'register-frame', id: 1, template: 'react' }, [port]);
+    fromParent({ type: 'register-frame', id: 1, template: 'react', logLevel: 0 }, [port]);
     await settle();
   });
 
