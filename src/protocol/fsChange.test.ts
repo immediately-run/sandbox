@@ -12,7 +12,13 @@
 // the whole suite stayed green with the frame's WIRING gutted (verdict computed and
 // discarded), because only the pure function had tests. The gate carries the memory,
 // so gutting it now fails here.
-import { decideWorktreeBatch, FsChangeGate, type FsChangeAdmissionInput } from './fsChange';
+import {
+  applyWorktreeBatch,
+  decideWorktreeBatch,
+  FilesChangedAnnouncer,
+  FsChangeGate,
+  type FsChangeAdmissionInput,
+} from './fsChange';
 
 const batch = (paths: string[], epoch?: number): FsChangeAdmissionInput => ({ paths, epoch });
 /** A batch from a host that does not speak `epoch` (or speaks it badly). */
@@ -101,5 +107,74 @@ describe('FsChangeGate — the admission the frame actually performs', () => {
     const b = new FsChangeGate();
     expect(a.admit(batch(['/x.ts'], 1))).toBe(true);
     expect(b.admit(batch(['/x.ts'], 1))).toBe(true);
+  });
+});
+
+describe('applyWorktreeBatch: what one working-tree batch does to the frame', () => {
+  const frame = () => {
+    const calls: [string, string[]?][] = [];
+    const gate = new FsChangeGate();
+    const apply = (message: FsChangeAdmissionInput) =>
+      applyWorktreeBatch(message, gate, {
+        markFilesChanged: (paths) => calls.push(['mark', paths]),
+        scheduleCompile: () => calls.push(['compile']),
+        announce: (paths) => calls.push(['announce', paths]),
+      });
+    return { calls, apply };
+  };
+
+  it('invalidates, schedules the rebuild, then announces the paths as the host sent them', () => {
+    const { calls, apply } = frame();
+    apply({ paths: ['/theme/tokens.json'], epoch: 1 });
+    expect(calls).toEqual([['mark', ['/app/theme/tokens.json']], ['compile'], ['announce', ['/theme/tokens.json']]]);
+  });
+
+  it('announces both paths of a rename', () => {
+    const { calls, apply } = frame();
+    apply({ paths: ['/old.json', '/new.json'], epoch: 1 });
+    expect(calls[2]).toEqual(['announce', ['/old.json', '/new.json']]);
+  });
+
+  it('does nothing for an empty batch or one with no paths', () => {
+    const { calls, apply } = frame();
+    apply({ paths: [], epoch: 1 });
+    apply({ epoch: 2 });
+    expect(calls).toEqual([]);
+  });
+
+  it('applies and announces a repeated batch once', () => {
+    const { calls, apply } = frame();
+    apply({ paths: ['/a.tsx'], epoch: 1 });
+    apply({ paths: ['/a.tsx'], epoch: 1 });
+    expect(calls.map(([name]) => name)).toEqual(['mark', 'compile', 'announce']);
+  });
+});
+
+describe('FilesChangedAnnouncer', () => {
+  it('tells every listener, and stops telling one that unsubscribed', () => {
+    const announcer = new FilesChangedAnnouncer(jest.fn());
+    const first = jest.fn();
+    const second = jest.fn();
+    const stop = announcer.subscribe(first);
+    announcer.subscribe(second);
+    announcer.announce(['/a.json']);
+    stop();
+    announcer.announce(['/b.json']);
+    expect(first.mock.calls).toEqual([[['/a.json']]]);
+    expect(second.mock.calls).toEqual([[['/a.json']], [['/b.json']]]);
+  });
+
+  it('reports a listener that throws and still tells the others', () => {
+    const onError = jest.fn();
+    const announcer = new FilesChangedAnnouncer(onError);
+    const failure = new Error('app bug');
+    const other = jest.fn();
+    announcer.subscribe(() => {
+      throw failure;
+    });
+    announcer.subscribe(other);
+    expect(() => announcer.announce(['/a.json'])).not.toThrow();
+    expect(onError).toHaveBeenCalledWith(failure);
+    expect(other).toHaveBeenCalledWith(['/a.json']);
   });
 });

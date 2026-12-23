@@ -17,7 +17,7 @@ import { withRaceTolerance } from './FileSystem/raceTolerance';
 import { mountWatchRelay, withMountWatchRelay } from './FileSystem/mountWatchEvents';
 import { FormFactorService } from './formFactor/FormFactorService';
 import { REQUEST_FORM_FACTOR_MESSAGE } from './formFactor/formFactorState';
-import { APP_ROOT, underAppRoot } from './fsLayout';
+import { APP_ROOT } from './fsLayout';
 import {
   ACTION,
   CONSOLE,
@@ -48,7 +48,7 @@ import {
 import { IFrameParentMessageBus } from './protocol/iframe';
 import { HOST_MOUNT_ROOTS, REPO_MOUNT_ROOTS, admitMountAdd, isAllowedMountPath } from './protocol/mountAdmission';
 import { applyMountAdd } from './protocol/mountSequence';
-import { FsChangeGate, applyMountChange } from './protocol/fsChange';
+import { FilesChangedAnnouncer, FsChangeGate, applyMountChange, applyWorktreeBatch } from './protocol/fsChange';
 // The versions this frame announces on the handshake (T45). Both are plain
 // compile-time constants OWNED BY THIS REPO — R3-274d retired the build step that
 // read the SDK's number out of a sibling checkout. See protocol/version.ts.
@@ -58,7 +58,6 @@ import { applyThemeCanvas } from './theme/themeCanvas';
 import { ThemeService } from './theme/ThemeService';
 import { REQUEST_THEME_MESSAGE } from './theme/themeState';
 import { Debouncer } from './utils/Debouncer';
-import { Emitter } from './utils/emitter';
 import { DisposableStore } from './utils/Disposable';
 import { getDocumentHeight } from './utils/document';
 import { ParentImmutableFetchResult, registerParentImmutableFetch } from './utils/fetch';
@@ -108,10 +107,9 @@ class SandpackInstance {
   /** Refuses a working-tree `fs-change` batch this frame has already applied, so a
    *  re-announcement recompiles nothing. Owns its own memory — see `FsChangeGate`. */
   private fsChangeGate = new FsChangeGate();
-  /** The paths of each batch this frame rebuilds for, repo-relative with a leading slash. The
-   *  discovery global publishes it, so the SDK can re-read a file no module imports, such as the
-   *  author token file. */
-  private filesChanged = new Emitter<string[]>();
+  /** Announces each batch this frame rebuilds for. The discovery global publishes it, so the
+   *  SDK can re-read a file no module imports, such as the author token file. */
+  private filesChanged = new FilesChangedAnnouncer(logger.error);
   // The repo's Port-backed fs (mounted at /app); kept so it can also be
   // dual-mounted at its canonical /mnt/{hash} address (§11.2, handleRepoMount).
   private repoPortFs?: Awaited<ReturnType<typeof resolveMountConfig>>;
@@ -192,10 +190,7 @@ class SandpackInstance {
       // Default to the legacy /app path; upgraded to the canonical /mnt/{hash}
       // path when the host answers `request-repo-mount` (FILE_SHARING §11.2).
       appMountPath: APP_ROOT,
-      onFilesChanged: (listener: (paths: string[]) => void) => {
-        const subscription = this.filesChanged.event(listener);
-        return () => subscription.dispose();
-      },
+      onFilesChanged: (listener: (paths: string[]) => void) => this.filesChanged.subscribe(listener),
     };
     this.announceHandshake();
 
@@ -472,18 +467,18 @@ class SandpackInstance {
         // state in the gate makes the admission a unit under test; what is left here
         // is a call whose removal is visible.
         //
-        // Scope: this suppresses the BUNDLER RECOMPILE only. `handleParentMessage` is
+        // Scope: this suppresses the recompile and the announcement. `handleParentMessage` is
         // one subscriber on a multi-subscriber bus, and the SDK's transport holds its
         // own — so `onFsChange` in app code still sees every batch, duplicates
         // included, and the editor-as-app's origin exclusion is untouched.
         this.readyPromise
           .then(() => {
-            if (!this.fsChangeGate.admit(message)) return;
-            const paths = (message.paths ?? []).map((p: string) => underAppRoot(p));
-            this.bundler.markFilesChanged(paths);
-            this.compileDebouncer.debounce(() => this.runCompile());
-            // Last: a listener is app code, and one that throws must not cost the rebuild.
-            this.filesChanged.fire(message.paths ?? []);
+            // `paths` is read here because the protocol check records the fields this handler reads.
+            applyWorktreeBatch({ ...message, paths: message.paths ?? [] }, this.fsChangeGate, {
+              markFilesChanged: (paths) => this.bundler.markFilesChanged(paths),
+              scheduleCompile: () => this.compileDebouncer.debounce(() => this.runCompile()),
+              announce: (paths) => this.filesChanged.announce(paths),
+            });
           })
           .catch(logger.error);
         break;

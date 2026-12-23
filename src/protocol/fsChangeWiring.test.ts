@@ -39,28 +39,20 @@ describe('the fs-change handler consults the admission gate', () => {
     expect(mount).not.toMatch(/fsChangeGate\.admit/);
   });
 
-  it('gates on `fsChangeGate.admit` and returns when it refuses', () => {
-    // The negation + early return, not merely a mention: a call whose result is
-    // discarded is the precise shape the review injected.
-    expect(fsChangeBranch()).toMatch(/if\s*\(\s*!\s*this\.fsChangeGate\.admit\([^)]*\)\s*\)\s*return\s*;/);
+  it('connects working-tree batches to the tested function, the frame gate and the real bundler', () => {
+    // Whitespace-exact and uncommented, so a commented-out or wrapped line fails.
+    expect(fsChangeBranch()).toContain(`
+            applyWorktreeBatch({ ...message, paths: message.paths ?? [] }, this.fsChangeGate, {
+              markFilesChanged: (paths) => this.bundler.markFilesChanged(paths),
+              scheduleCompile: () => this.compileDebouncer.debounce(() => this.runCompile()),
+              announce: (paths) => this.filesChanged.announce(paths),
+            });
+          })`);
   });
 
-  it('admits BEFORE it invalidates or schedules a compile', () => {
-    const branch = fsChangeBranch().slice(fsChangeBranch().indexOf('// The parent observed'));
-    const admit = branch.indexOf('this.fsChangeGate.admit(');
-    const mark = branch.indexOf('markFilesChanged');
-    const compile = branch.indexOf('compileDebouncer');
-    expect(admit).toBeGreaterThan(-1);
-    expect(mark).toBeGreaterThan(admit);
-    expect(compile).toBeGreaterThan(admit);
-  });
-
-  it('announces the batch to app code after the rebuild is scheduled', () => {
-    const branch = fsChangeBranch().slice(fsChangeBranch().indexOf('// The parent observed'));
-    const announce = branch.indexOf('this.filesChanged.fire(message.paths ?? [])');
-    expect(announce).toBeGreaterThan(branch.indexOf('this.compileDebouncer.debounce('));
+  it('publishes the announcer on the discovery global', () => {
     expect(INDEX).toMatch(
-      /onFilesChanged: \(listener[^)]*\) => void\) => \{\s*const subscription = this\.filesChanged\.event\(listener\);/,
+      /\n      onFilesChanged: \(listener: \(paths: string\[\]\) => void\) => this\.filesChanged\.subscribe\(listener\),\n/,
     );
   });
 
