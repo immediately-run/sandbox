@@ -107,13 +107,16 @@ describe('ModuleRegistry dist-declared transitive rescue (R3-1203)', () => {
     await r.preloadModules();
 
     // The rescue registered the package through the same synthesis a dropped
-    // top-level dep takes: a transpiled entry at the package root.
+    // top-level dep takes: the esm.sh entry stub at the package root, re-exporting
+    // the real module, which lands beside it under esm/.
     const rescued = r.modules.get('@codemirror/streamparser');
     expect(rescued).toBeDefined();
     const index = rescued!.files['index.js'] as ICDNModuleFile;
     expect(index).toBeDefined();
-    expect(index.c).toMatch(/StringStream/); // the real module came through the real transpile
-    expect(index.d).toEqual([]); // a pure leaf — nothing left to resolve
+    expect(index.d.filter((d) => !d.startsWith('core-js/'))).toEqual(['./esm/1-streamparser.js']);
+    const real = rescued!.files['esm/1-streamparser.js'] as ICDNModuleFile;
+    expect(real.c).toMatch(/StringStream/); // the real module came through the real transpile
+    expect(real.d.filter((d) => !d.startsWith('core-js/'))).toEqual([]); // a pure leaf — nothing left to resolve
     // The manifest records the resolution (later fallback externals lists read it).
     expect(r.manifest).toContainEqual({ n: '@codemirror/streamparser', v: '*', d: 1 });
     // And the esmFallbacks slot — the subpath rail serves deep imports of the
