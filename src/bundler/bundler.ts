@@ -2116,12 +2116,31 @@ export class Bundler {
     }
 
     if (changedFiles.length) {
+      // A changed path that is no longer a file was DELETED. Re-transforming it can
+      // only fail ("Failed to re-read source … usually a failed fetch", from a
+      // transform nothing awaits), so it leaves the graph instead, and the modules
+      // that imported it are re-transformed in its place: while they still import it
+      // they fail with the honest "Cannot find module <deleted> from <importer>", and
+      // once they are rewritten without the import they compile clean.
+      const toRetransform = new Set<string>();
+      for (const changedFile of changedFiles) {
+        if (!this.getModule(changedFile)) continue;
+        if (await this.fs.isFileAsync(changedFile)) {
+          toRetransform.add(changedFile);
+          continue;
+        }
+        this.modules.delete(changedFile);
+        for (const importer of this.getInitiators(changedFile)) {
+          if (importer !== changedFile && this.getModule(importer)) toRetransform.add(importer);
+        }
+        this.initiators.delete(changedFile);
+      }
       const promises = [];
-      for (let changedFile of changedFiles) {
-        const module = this.getModule(changedFile);
+      for (const path of toRetransform) {
+        const module = this.getModule(path);
         if (module) {
           module.resetCompilation();
-          promises.push(this.transformModule(changedFile));
+          promises.push(this.transformModule(path));
         }
       }
       await Promise.all(promises);
