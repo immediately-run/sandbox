@@ -17,7 +17,7 @@ import { withRaceTolerance } from './FileSystem/raceTolerance';
 import { mountWatchRelay, withMountWatchRelay } from './FileSystem/mountWatchEvents';
 import { FormFactorService } from './formFactor/FormFactorService';
 import { REQUEST_FORM_FACTOR_MESSAGE } from './formFactor/formFactorState';
-import { APP_ROOT, underAppRoot } from './fsLayout';
+import { APP_ROOT } from './fsLayout';
 import {
   ACTION,
   CONSOLE,
@@ -48,7 +48,7 @@ import {
 import { IFrameParentMessageBus } from './protocol/iframe';
 import { HOST_MOUNT_ROOTS, REPO_MOUNT_ROOTS, admitMountAdd, isAllowedMountPath } from './protocol/mountAdmission';
 import { applyMountAdd } from './protocol/mountSequence';
-import { FsChangeGate, applyMountChange } from './protocol/fsChange';
+import { FilesChangedAnnouncer, FsChangeGate, applyMountChange, applyWorktreeBatch } from './protocol/fsChange';
 // The versions this frame announces on the handshake (T45). Both are plain
 // compile-time constants OWNED BY THIS REPO — R3-274d retired the build step that
 // read the SDK's number out of a sibling checkout. See protocol/version.ts.
@@ -107,6 +107,9 @@ class SandpackInstance {
   /** Refuses a working-tree `fs-change` batch this frame has already applied, so a
    *  re-announcement recompiles nothing. Owns its own memory — see `FsChangeGate`. */
   private fsChangeGate = new FsChangeGate();
+  /** Announces each working-tree batch this frame rebuilds for. The discovery global publishes it, so the
+   *  SDK can re-read a file no module imports, such as the author token file. */
+  private filesChanged = new FilesChangedAnnouncer(logger.error);
   // The repo's Port-backed fs (mounted at /app); kept so it can also be
   // dual-mounted at its canonical /mnt/{hash} address (§11.2, handleRepoMount).
   private repoPortFs?: Awaited<ReturnType<typeof resolveMountConfig>>;
@@ -187,6 +190,7 @@ class SandpackInstance {
       // Default to the legacy /app path; upgraded to the canonical /mnt/{hash}
       // path when the host answers `request-repo-mount` (FILE_SHARING §11.2).
       appMountPath: APP_ROOT,
+      onFilesChanged: (listener: (paths: string[]) => void) => this.filesChanged.subscribe(listener),
     };
     this.announceHandshake();
 
@@ -458,21 +462,22 @@ class SandpackInstance {
         // The decision AND its memory live in the gate, deliberately: an adversarial
         // review of the first version of this change gutted these lines (verdict
         // computed, discarded) and the whole suite stayed green, because only the pure
-        // function was tested and `handleParentMessage` is unreachable from a test
-        // (`window['sandpack'] = new SandpackInstance()` at module scope). Keeping the
+        // function was tested. `fsChangeFrame.test.ts` now drives this handler. Keeping the
         // state in the gate makes the admission a unit under test; what is left here
         // is a call whose removal is visible.
         //
-        // Scope: this suppresses the BUNDLER RECOMPILE only. `handleParentMessage` is
+        // Scope: this suppresses the recompile and the announcement. `handleParentMessage` is
         // one subscriber on a multi-subscriber bus, and the SDK's transport holds its
         // own — so `onFsChange` in app code still sees every batch, duplicates
         // included, and the editor-as-app's origin exclusion is untouched.
         this.readyPromise
           .then(() => {
-            if (!this.fsChangeGate.admit(message)) return;
-            const paths = (message.paths ?? []).map((p: string) => underAppRoot(p));
-            this.bundler.markFilesChanged(paths);
-            this.compileDebouncer.debounce(() => this.runCompile());
+            // `paths` is read here because the protocol check records the fields this handler reads.
+            applyWorktreeBatch({ ...message, paths: message.paths ?? [] }, this.fsChangeGate, {
+              markFilesChanged: (paths) => this.bundler.markFilesChanged(paths),
+              scheduleCompile: () => this.compileDebouncer.debounce(() => this.runCompile()),
+              announce: (paths) => this.filesChanged.announce(paths),
+            });
           })
           .catch(logger.error);
         break;
