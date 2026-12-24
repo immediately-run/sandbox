@@ -122,6 +122,27 @@ describe('ModuleRegistry.fetchManifest with a lockset', () => {
     expect(mockedFetchManifest).not.toHaveBeenCalled();
   });
 
+  it.each(['the lockset', 'the live answer'])(
+    'IR-150: drops an entry that is not a package name from %s',
+    async (source) => {
+      const hostile = ['react/cjs', '@babel/runtime/helpers', 'react/', '../react', ''].map((n) => ({
+        n,
+        v: '1.0.0',
+        d: 1,
+      }));
+      const resolved = [...RESOLVED, { n: '@babel/runtime', v: '7.0.0', d: 1 }];
+      const r = registry();
+      if (source === 'the lockset') {
+        await r.fetchManifest({ ...DEPS }, true, lockset({ resolved: [...hostile, ...resolved] }));
+        expect(mockedFetchManifest).not.toHaveBeenCalled();
+      } else {
+        mockedFetchManifest.mockResolvedValue([...hostile, ...resolved]);
+        await r.fetchManifest({ ...DEPS });
+      }
+      expect(r.manifest).toEqual(resolved);
+    },
+  );
+
   it('matches against the post-filter DepMap (build deps stripped)', async () => {
     const r = registry();
     // vite is a build dep: filtered out before comparison, so the lockset

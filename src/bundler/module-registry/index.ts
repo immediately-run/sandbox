@@ -293,6 +293,14 @@ export class ModuleRegistry {
       logger.debug('fetched manifest', this.manifest);
     }
 
+    // IR-150: an entry's files are registered under its name, so one named `react/cjs` would
+    // put unchecked code inside `react`. Whatever answered, only a package's own name is kept.
+    this.manifest = this.manifest.filter(({ n }) => {
+      if (packageNameOf(n) === n) return true;
+      logger.warn(`Ignoring the resolved entry "${n}": it is not a package name`);
+      return false;
+    });
+
     // IR-150: a package asked for at the platform's version resolves to it on both paths,
     // whatever answered, so nothing can steer the boot to a version without hashes.
     this.manifest = pinPlatformPackages(sortedDeps, this.manifest, covered);
