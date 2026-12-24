@@ -1,5 +1,6 @@
 import { APP_ROOT, MANIFEST_SIDECAR_PATH } from '../../fsLayout';
 import { selfHostEntry, type SelfHostIndex } from './selfHostIndex';
+import { deriveFrontmatter } from '../frontmatterRow';
 import { isFrontmatterSource } from '../frontmatterSource';
 import {
   MDX_METADATA_SIDECAR_PATH,
@@ -7,7 +8,7 @@ import {
   parseMdxMetadataSidecar,
   SELFHOST_INDEX_PATH,
 } from '@immediately-run/platform-constants';
-import { parseFrontmatter, transformFile } from '@immediately-run/transpiler';
+import { transformFile } from '@immediately-run/transpiler';
 import {
   ARTIFACTS_DIR,
   type ArtifactIndex,
@@ -839,7 +840,7 @@ export class ArtifactStore {
       // false positive for a benign publisher (the CLI uses this same parser, §1.3).
       const seededFrontmatter = opts?.frontmatterOf?.(appModulePath);
       if (seededFrontmatter !== undefined && isFrontmatterSource(appModulePath)) {
-        const liveFrontmatter = parseFrontmatter(source).data;
+        const liveFrontmatter = deriveFrontmatter(source).data;
         if (JSON.stringify(liveFrontmatter) !== JSON.stringify(seededFrontmatter)) {
           this.discardAll();
           return { tampered: true, path: appModulePath, sampled: sample.length, reason: 'frontmatter-mismatch' };
