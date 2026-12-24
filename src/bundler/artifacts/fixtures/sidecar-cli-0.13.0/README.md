@@ -7,6 +7,6 @@ carries a stamp this runtime does not match.
 
 `content/list.mdx` is why it is recorded rather than typed. Its frontmatter block is a list and
 its body has a `<More />` excerpt: 0.9.1 wrote an `{ excerpt }`-only row for it, and the parser
-since 0.10.0 rejects the block, so a live scan writes no row.
+since 0.10.0 rejects the block, so a live scan writes a row that marks the rejection instead.
 
 It does not need regenerating when the transpiler moves: it stays older than the runtime.

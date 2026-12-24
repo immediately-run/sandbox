@@ -19,6 +19,7 @@ import {
   parseArtifactIndex,
   readableLayerOnly,
   selectSeedVariant,
+  type StaleToolchain,
   toolchainMismatch,
   type ToolchainStampMismatch,
   validateSeedEntry,
@@ -130,9 +131,9 @@ export interface MdxMetadataAdditive {
   droppedEntries: MdxMetadataDrop[];
   /** Non-app roots whose sidecar existed but could not be interpreted. */
   unusableRoots: { root: string; reason: MdxMetadataRejection }[];
-  /** Non-app roots whose sidecar was written by another toolchain (R3-1354): well-formed,
-   *  so not {@link unusableRoots}, but its rows may differ from what this parser returns. */
-  staleRoots: { root: string; mismatch: ToolchainStampMismatch }[];
+  /** Non-app roots whose sidecar was, or may have been, written by another toolchain
+   *  (R3-1354): not {@link unusableRoots}, but its rows may differ from what this parser returns. */
+  staleRoots: { root: string; mismatch: StaleToolchain }[];
   /**
    * Keys a NON-OWNING root declared frontmatter for. Root-joined keys are distinct whenever
    * the roots are, so this is reachable only through nested roots, which `addRoot` permits.
@@ -161,9 +162,9 @@ export interface MdxMetadataSeedResult extends MdxMetadataAdditive {
    * as it does on `securityReject`.
    */
   unusable?: MdxMetadataRejection;
-  /** Set when the app root's artifact index carries another toolchain's stamp (R3-1354).
-   *  Its sidecar came from that toolchain's parser, so the caller must live-scan. */
-  staleToolchain?: ToolchainStampMismatch;
+  /** Set when the app root's artifact index carries another toolchain's stamp, or cannot be
+   *  read (R3-1354). Its sidecar may come from another parser, so the caller must live-scan. */
+  staleToolchain?: StaleToolchain;
 }
 
 /** The additive diagnostics, all empty — the shape a distrusted or no-op seed returns. */
@@ -180,7 +181,7 @@ interface MdxMetadataRootResult {
   present: boolean;
   securityReject?: 'writable-layer-mdx-metadata';
   unusable?: MdxMetadataRejection;
-  staleToolchain?: ToolchainStampMismatch;
+  staleToolchain?: StaleToolchain;
   droppedEntries: MdxMetadataDrop[];
 }
 
@@ -237,7 +238,7 @@ export class ArtifactStore {
   private seededMetadataRoots = new Set<string>();
   // Each root's parsed artifact index, read once: both seeds check its toolchain stamp, and
   // the metadata seed of `/app` runs first.
-  private indexes = new Map<string, Promise<ArtifactIndex | null>>();
+  private indexes = new Map<string, Promise<ArtifactIndex | 'absent' | 'unreadable'>>();
   // Which root claimed each frontmatter key, across passes — so the later pass can tell a key
   // it is re-deriving from one another root already owns. Kept HERE rather than read off the
   // bundler's metadata store, which also holds keys from live reads that no root claimed.
@@ -331,17 +332,33 @@ export class ArtifactStore {
     };
   }
 
-  /** One root's artifact index; `null` when it is absent or unparseable. */
-  private indexFor(root: string): Promise<ArtifactIndex | null> {
+  /** One root's artifact index, or why there is none to use. */
+  private indexFor(root: string): Promise<ArtifactIndex | 'absent' | 'unreadable'> {
     let index = this.indexes.get(root);
     if (!index) {
-      index = this.fs
-        .readFileAsync(`${root}${INDEX_REPO_PATH}`)
-        .then((raw) => parseArtifactIndex(JSON.parse(raw)))
-        .catch(() => null);
+      index = this.readIndex(root);
       this.indexes.set(root, index);
     }
     return index;
+  }
+
+  private async readIndex(root: string): Promise<ArtifactIndex | 'absent' | 'unreadable'> {
+    let raw: string;
+    try {
+      raw = await this.fs.readFileAsync(`${root}${INDEX_REPO_PATH}`);
+    } catch {
+      return 'absent';
+    }
+    try {
+      return parseArtifactIndex(JSON.parse(raw)) ?? 'unreadable';
+    } catch {
+      return 'unreadable';
+    }
+  }
+
+  private staleToolchain(index: ArtifactIndex | 'absent' | 'unreadable'): StaleToolchain | null {
+    if (index === 'absent') return null;
+    return index === 'unreadable' ? 'unreadable-index' : toolchainMismatch(index.toolchain, this.embedded);
   }
 
   /** Seed one root's artifact section. Every failure mode is a no-op for THAT root only —
@@ -349,7 +366,7 @@ export class ArtifactStore {
   private async seedRoot(root: string, ctx: SeedContext): Promise<SeedResult> {
     const isAppRoot = root === APP_ROOT;
     const index = await this.indexFor(root);
-    if (!index) return { seeded: 0 };
+    if (typeof index === 'string') return { seeded: 0 };
     // §4.4 stamp gate: both version and toolchainHash must match. Per-root — a library
     // built with an older toolchain live-transpiles while the app still uses its artifacts.
     const mismatch = toolchainMismatch(index.toolchain, this.embedded);
@@ -606,9 +623,9 @@ export class ArtifactStore {
    * Aggregated the way `seed()` aggregates `seedRoot()`. `entries` is the union across roots,
    * but `present` / `securityReject` / `unusable` / `staleToolchain` are the APP root's
    * verdict ALONE, because all four answer one question for the caller — *must I live-walk
-   * the app tree?* — which only the app root's sidecar can answer. A mount's absent, damaged or stale sidecar is
-   * contained to that mount (surfaced in `unusableRoots` or `staleRoots`), never charged to
-   * `/app`.
+   * the app tree?* — which only the app root's sidecar can answer. A mount's absent, damaged
+   * or stale sidecar is contained to that mount (surfaced in `unusableRoots` or `staleRoots`),
+   * never charged to `/app`.
    *
    * **Call this once**, at boot. It is the pass that carries the app root's verdict, and a
    * second call could not: `/app` has already been read, so `present` would come back `false`
@@ -741,10 +758,11 @@ export class ArtifactStore {
     }
     // §4 fall-through: the rows are what the stamped toolchain's parser returned, and this
     // runtime's may return others for the same bytes, so a mismatch refuses them all, as it
-    // does the root's artifacts. A root with a sidecar and no index (`--no-artifacts`) has no
-    // stamp to compare, and seeds.
+    // does the root's artifacts. An index that does not parse refuses both too: its stamp
+    // proves nothing. A root with a sidecar and no index (`--no-artifacts`) has no stamp to
+    // compare, and seeds.
     const index = await this.indexFor(root);
-    const staleToolchain = index && toolchainMismatch(index.toolchain, this.embedded);
+    const staleToolchain = this.staleToolchain(index);
     if (staleToolchain) return { entries: new Map(), present: true, staleToolchain, droppedEntries: [] };
 
     // SHAPE is the shared validator's call (R3-275): unparseable JSON, a schema

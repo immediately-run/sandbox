@@ -124,7 +124,7 @@ function reportSeedDiagnostics(seed: MdxMetadataAdditive): void {
   }
   for (const { root, mismatch } of seed.staleRoots) {
     logger.warn(
-      `MDX metadata sidecar from another toolchain (${describeStampMismatch(mismatch)}) for root ${root} ` +
+      `MDX metadata sidecar cannot be tied to this toolchain (${describeStampMismatch(mismatch)}) for root ${root} ` +
         '— its entries are not seeded.',
     );
   }
@@ -1886,7 +1886,7 @@ export class Bundler {
       // R3-1354: an old CLI's sidecar can hold rows this parser would not write. Like an
       // unusable one, it is a cache to skip and no sign of tampering.
       logger.warn(
-        `MDX metadata sidecar from another toolchain (${describeStampMismatch(seed.staleToolchain)}) ` +
+        `MDX metadata sidecar cannot be tied to this toolchain (${describeStampMismatch(seed.staleToolchain)}) ` +
           '— live-scanning frontmatter instead.',
       );
       // fall through to the live walk

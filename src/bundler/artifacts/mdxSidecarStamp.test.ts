@@ -16,7 +16,8 @@ import {
 //
 // The zip is a real one, written by CLI 0.13.0 with transpiler 0.9.1
 // (fixtures/sidecar-cli-0.13.0/README.md). Its row for the list page is the disagreement: today's
-// parser rejects that block, so a live scan has no row for it.
+// parser rejects that block, so a live scan writes a row that says so (R3-1352) and the stale
+// `{ excerpt }` row would hide it.
 
 type Zip = Record<string, string>;
 const ZIP: Zip = JSON.parse(
@@ -33,11 +34,19 @@ const restamped = (zip: Zip): Zip => {
     [INDEX]: JSON.stringify({ ...index, toolchain: { ...index.toolchain, ...getEmbeddedToolchain() } }),
   };
 };
+/** The same zip with an index that is there but does not parse. */
+const withIndex = (zip: Zip, index: string): Zip => ({ ...zip, [INDEX]: index });
+const UNREADABLE: [string, string][] = [
+  ['is of a later schema', JSON.stringify({ ...JSON.parse(ZIP[INDEX]), schemaVersion: 2 })],
+  ['has a malformed entry', JSON.stringify({ ...JSON.parse(ZIP[INDEX]), files: { 'src/App.tsx': {} } })],
+  ['is truncated', ZIP[INDEX].slice(0, -20)],
+];
 /** The same zip as `cache-zip --no-artifacts` writes it: a sidecar and no stamp. */
 const withoutIndex = (zip: Zip): Zip =>
   Object.fromEntries(Object.entries(zip).filter(([path]) => path !== INDEX && !path.includes('/transpiled/')));
 
 const SEEDED_LIST = { excerpt: '\nThe teaser.\n\n' };
+const LIVE_LIST = { frontmatterRejected: expect.objectContaining({ kind: 'not-a-map' }) };
 const SEEDED_POST = { title: 'Hello', tags: ['a'] };
 /** A live read adds `headings`, which no sidecar row carries. */
 const LIVE_POST = { ...SEEDED_POST, headings: [{ id: 'hello', text: 'Hello', depth: 1 }] };
@@ -55,14 +64,15 @@ describe('R3-1354 — the sidecar honours its root’s toolchain stamp', () => {
     unmount = null;
     await h.teardown();
   });
-  const said = () => warn.mock.calls.map((c) => c.join(' ')).filter((line) => line.includes('another toolchain'));
+  const said = () =>
+    warn.mock.calls.map((c) => c.join(' ')).filter((line) => line.includes('cannot be tied to this toolchain'));
 
   it('a mismatched stamp seeds no /app row: the tree is live-scanned, and the log says why', async () => {
     h = await createBundlerHarness(ZIP);
     await h.bundler.preloadMDXMetadata();
 
     const meta = lastMetadataOf(h);
-    expect(meta.has('/app/content/list.mdx')).toBe(false);
+    expect(meta.get('/app/content/list.mdx')).toEqual(LIVE_LIST);
     expect(meta.get('/app/content/post.mdx')).toEqual(LIVE_POST);
     expect(said()).toHaveLength(1);
     expect(said()[0]).toContain('version: zip 0.9.1');
@@ -86,6 +96,26 @@ describe('R3-1354 — the sidecar honours its root’s toolchain stamp', () => {
 
     expect(lastMetadataOf(h).get('/app/content/post.mdx')).toEqual(SEEDED_POST);
     expect(said()).toEqual([]);
+  });
+
+  it.each(UNREADABLE)('an index that %s proves no stamp: its rows are not seeded', async (_, index) => {
+    h = await createBundlerHarness(withIndex(ZIP, index));
+    await h.bundler.preloadMDXMetadata();
+
+    expect(lastMetadataOf(h).get('/app/content/list.mdx')).toEqual(LIVE_LIST);
+    expect(said()).toHaveLength(1);
+    expect(said()[0]).toContain('artifact index cannot be read');
+  });
+
+  it('a mount with an unreadable index seeds nothing and is named', async () => {
+    h = await createBundlerHarness(restamped(ZIP));
+    unmount = await mountInMemoryFs(MOUNT, withIndex(restamped(ZIP), '{'));
+    h.bundler.artifactStore.addRoot(MOUNT);
+    await h.bundler.preloadMDXMetadata();
+
+    expect([...lastMetadataOf(h).keys()].filter((key) => key.startsWith(MOUNT))).toEqual([]);
+    expect(said()).toHaveLength(1);
+    expect(said()[0]).toContain(`for root ${MOUNT}`);
   });
 
   it('a stale mount seeds nothing and is named, while /app keeps its rows', async () => {
@@ -118,7 +148,7 @@ describe('R3-1354 — the sidecar honours its root’s toolchain stamp', () => {
     const metadata = await h.bundler.artifactStore.seedMdxMetadata(ctx);
     const artifacts = await h.bundler.artifactStore.seed(ctx);
 
-    expect(metadata.staleToolchain?.stamped.version).toBe('0.9.1');
+    expect(metadata.staleToolchain).toMatchObject({ stamped: { version: '0.9.1' } });
     expect(metadata.unusable).toBeUndefined();
     // One stamp, one verdict, for both halves of the section.
     expect(artifacts.stampMismatches).toEqual([{ root: '/app', mismatch: metadata.staleToolchain }]);

@@ -198,9 +198,14 @@ function divergentPrefix(a: string, b: string): [string, string] {
   return [a.slice(0, n), b.slice(0, n)];
 }
 
+/** Why a root's sidecar cannot be tied to this runtime's toolchain: the stamps differ, or
+ *  the root has an artifact index that does not parse, so its stamp proves nothing. */
+export type StaleToolchain = ToolchainStampMismatch | 'unreadable-index';
+
 /** The fields that differ, both values each. Hashes are shortened to a prefix the eye
  *  compares (see `divergentPrefix`). */
-export function describeStampMismatch(m: ToolchainStampMismatch): string {
+export function describeStampMismatch(m: StaleToolchain): string {
+  if (m === 'unreadable-index') return 'its artifact index cannot be read';
   const parts = m.fields.map((f) => {
     if (f === 'version') return `version: zip ${m.stamped.version} ≠ runtime ${m.embedded.version}`;
     const [z, r] = divergentPrefix(m.stamped.toolchainHash, m.embedded.toolchainHash);
