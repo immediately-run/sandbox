@@ -41,10 +41,14 @@ describe('M3 per-frame CSP (UI_AS_APPS §G1a / R3-234)', () => {
     });
 
     it('m3.html loads the SAME bundler entry point as index.html', () => {
-      // The two documents must differ ONLY in the policy: an M3 app has to run
-      // the same bundler, or "M3" quietly becomes a different product.
+      // The two documents must differ ONLY in the policy and the script that closes
+      // what a policy cannot (`m3NetworkGuard.test.ts`): an M3 app has to run the
+      // same bundler, or "M3" quietly becomes a different product.
       const strip = (html: string) =>
-        html.replace(/<!--[\s\S]*?-->/g, '').replace(/<meta[^>]*Content-Security-Policy[\s\S]*?\/>/i, '');
+        html
+          .replace(/<!--[\s\S]*?-->/g, '')
+          .replace(/<meta[^>]*Content-Security-Policy[\s\S]*?\/>/i, '')
+          .replace(/<script>[\s\S]*?<\/script>/, '');
       const normalize = (html: string) => strip(html).replace(/\s+/g, ' ').trim();
       expect(normalize(readFileSync(join(SRC, 'm3.html'), 'utf8'))).toBe(
         normalize(readFileSync(join(SRC, 'index.html'), 'utf8')),

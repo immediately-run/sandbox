@@ -48,6 +48,7 @@ import { ModuleRegistry } from './module-registry';
 import { esmFallbackSubpathPath, parseBareSubpath, relativeFallbackPackage } from './module-registry/esm-fallback';
 import { resolveFromCdnLayout } from './module-registry/cdnLayoutResolve';
 import { LocksetSection, locksetEchoContextFor, validateLockset } from './module-registry/lockset';
+import { isUnattendedFrame } from '../unattendedFrame';
 import { collectLocalEntrySideEffects } from './sideEffectImports';
 import { classifyDeclaredEntry } from './entryPoint';
 import { Module } from './module/Module';
@@ -2290,8 +2291,9 @@ export class Bundler {
     // never executes (the render entry is the URL-selected `App.tsx`). Harvest
     // that file's *side-effect* imports and fold the resolved modules into the
     // graph so they're applied, WITHOUT running its `render()` call. First load
-    // only; the modules then live in the graph and HMR like any other.
-    if (this.isFirstLoad) {
+    // only; the modules then live in the graph and HMR like any other. The entry of an
+    // unattended run is a job, not the app: what the app's own entry does is not for it.
+    if (this.isFirstLoad && !isUnattendedFrame()) {
       const { sideEffectModules } = await collectLocalEntrySideEffects({
         entryPoint: resolvedEntryPoint,
         resolve: (specifier, from) => this.resolveAsync(specifier, from),
