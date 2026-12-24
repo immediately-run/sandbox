@@ -1,14 +1,15 @@
 /**
  * esm.sh fallback source helpers (esm-fallback.ts): entry-URL construction,
- * re-export-stub following, specifier classification, and module synthesis.
+ * module-graph following, specifier classification, and module synthesis.
  * The ModuleRegistry wiring that consumes these (index.ts) is tested in
  * index.test.ts.
  */
 import {
   EsmFallbackFetcher,
   esmFallbackEntryUrl,
-  fetchEsmFallbackSource,
-  importedSpecifiers,
+  ESM_FALLBACK_MAX_BYTES,
+  ESM_FALLBACK_MAX_MODULES,
+  fetchEsmFallbackGraph,
   isEsmInternal,
   nativeEsmFallbackSubpathLoader,
   nativeEsmFallbackPackageIndexLoader,
@@ -16,13 +17,14 @@ import {
   relativeFallbackPackage,
   withFallbackSubpathExports,
   EsmFallbackIndexRequired,
-  parseReexportStub,
   synthesizeEsmFallbackModule,
 } from './esm-fallback';
 import { ICDNModuleFile } from './module-cdn';
 import { retryFetch } from '../../utils/fetch';
 import { readFileSync } from 'fs';
 import { join } from 'path';
+import { gunzipSync } from 'zlib';
+import { transformFile } from '@immediately-run/transpiler';
 import { scanCjsModule } from '../transforms/raw-cjs/scan';
 import { processPackageJSON } from '../../resolver/utils/pkg-json';
 
@@ -32,14 +34,21 @@ const mockedRetryFetch = retryFetch as jest.MockedFunction<typeof retryFetch>;
 const jsonResponse = (body: string, status = 200): Response =>
   ({ ok: status >= 200 && status < 300, status, text: async () => body } as unknown as Response);
 
-// A stand-in for the esm.sh `.mjs`: bare `import ... from "react"` + real code, so
-// the transpile yields `require("react")` resolved by the bundler to the app React.
-const LUCIDE_MJS = [
-  'import { createElement, forwardRef, useContext, createContext } from "react";',
-  'const IconContext = createContext({});',
-  'export const Search = forwardRef((p, ref) => { useContext(IconContext); return createElement("svg", { ...p, ref }); });',
-  'export const Camera = forwardRef((p, ref) => createElement("svg", { ...p, ref }));',
-].join('\n');
+/** A recorded esm.sh module graph (scripts/record-esm-graph.mjs): the entry URL and
+ *  every module reachable from it, byte-for-byte as esm.sh served it. */
+interface RecordedGraph {
+  entry: string;
+  modules: Record<string, string>;
+}
+const recorded = (file: string): RecordedGraph =>
+  JSON.parse(gunzipSync(readFileSync(join(__dirname, '../testHarness/fixtures/esm-sh', file))).toString('utf8'));
+const replay =
+  (g: RecordedGraph): EsmFallbackFetcher =>
+  async (url) => {
+    const body = g.modules[url];
+    if (body === undefined) throw new Error(`HTTP 404 fetching ${url}`);
+    return body;
+  };
 
 describe('esm.sh source helpers', () => {
   it('esmFallbackEntryUrl externalizes the resolved deps (sorted) and pins target', () => {
@@ -53,19 +62,6 @@ describe('esm.sh source helpers', () => {
     expect(isEsmInternal('https://esm.sh/x.mjs')).toBe(true);
     expect(isEsmInternal('react')).toBe(false);
     expect(isEsmInternal('react-dom/client')).toBe(false);
-  });
-
-  it('importedSpecifiers collects static + dynamic specifiers', () => {
-    const src = 'import a from "react";\nexport * from "/chunk.mjs";\nconst x = import("./y.mjs");';
-    expect(importedSpecifiers(src).sort()).toEqual(['./y.mjs', '/chunk.mjs', 'react']);
-  });
-
-  it('parseReexportStub returns the single internal target, else null', () => {
-    expect(parseReexportStub('/* esm.sh */\nexport * from "/lucide-react@1.21.0/es2022/lucide-react.mjs";')).toBe(
-      'https://esm.sh/lucide-react@1.21.0/es2022/lucide-react.mjs',
-    );
-    expect(parseReexportStub(LUCIDE_MJS)).toBeNull(); // real module, not a stub
-    expect(parseReexportStub('export * from "/a.mjs"; export * from "/b.mjs";')).toBeNull(); // multi-target
   });
 });
 
@@ -210,7 +206,9 @@ describe('native fallback file index', () => {
 
 describe('fallback named exports preserve the synthesized root', () => {
   const synthetic = (
-    synthesizeEsmFallbackModule('pkg', '^1', 'exports.root = 1;', []).f['package.json'] as ICDNModuleFile
+    synthesizeEsmFallbackModule('pkg', '^1', [{ path: 'index.js', code: 'exports.root = 1;', deps: [] }]).f[
+      'package.json'
+    ] as ICDNModuleFile
   ).c;
 
   it('adds conditional and wildcard subpaths using the normal resolver, without changing the root', () => {
@@ -284,30 +282,105 @@ describe('parseBareSubpath — the subpath-retry predicate', () => {
   });
 });
 
-describe('fetchEsmFallbackSource', () => {
-  it('follows a re-export stub to the real self-contained module', async () => {
-    const fetcher: EsmFallbackFetcher = async (url) =>
-      url.includes('lucide-react.mjs') ? LUCIDE_MJS : 'export * from "/lucide-react@1.21.0/es2022/lucide-react.mjs";';
-    const src = await fetchEsmFallbackSource('https://esm.sh/lucide-react@^1.21.0?external=react', fetcher);
-    expect(src).toBe(LUCIDE_MJS);
+describe('fetchEsmFallbackGraph — the recorded esm.sh graphs', () => {
+  // The registry's transpile: the real shared chain, at the package path.
+  const transpile = async (path: string, code: string) => {
+    const r = await transformFile({ path: `/node_modules/pkg/${path}`, code });
+    if ('error' in r) throw new Error(r.error.message);
+    return r;
+  };
+  // Every package file must resolve: each relative dep lands on a file of the graph,
+  // its `require` is in the code, and no esm.sh-internal specifier survives.
+  const assertClosed = (files: { path: string; code: string; deps: string[] }[]): void => {
+    const paths = new Set(files.map((f) => f.path));
+    for (const { path, code, deps } of files) {
+      for (const spec of deps) {
+        expect(spec.startsWith('/') || spec.startsWith('https:')).toBe(false);
+        if (!spec.startsWith('.')) continue;
+        expect(code).toContain(`require(${JSON.stringify(spec)})`);
+        const target = new URL(spec, `file:///pkg/${path}`).pathname.replace('/pkg/', '');
+        expect(paths.has(target)).toBe(true);
+      }
+      expect(code).not.toMatch(/require\("\/|require\("https:/);
+    }
+  };
+
+  it('lucide-react@1.95.0 (stub with chunk preloads + root + 3 chunks) becomes closed files', async () => {
+    const g = recorded('lucide-react@1.95.0.json.gz');
+    const files = await fetchEsmFallbackGraph(g.entry, replay(g), transpile);
+    expect(files).toHaveLength(Object.keys(g.modules).length);
+    expect(files[0].path).toBe('index.js');
+    assertClosed(files);
+    // The bare imports left are the externalized react and the chain's own core-js helpers.
+    const bare = new Set(files.flatMap((f) => f.deps.filter((s) => !s.startsWith('.'))));
+    expect([...bare].filter((s) => !s.startsWith('core-js/'))).toEqual(['react']);
+  }, 60000);
+
+  it('csv-parse@7.0.3 (nested dirs, a self-import, esm.sh node polyfills) becomes closed files', async () => {
+    const g = recorded('csv-parse@7.0.3.json.gz');
+    const files = await fetchEsmFallbackGraph(g.entry, replay(g), transpile);
+    expect(files).toHaveLength(Object.keys(g.modules).length);
+    assertClosed(files);
+  }, 60000);
+
+  it('a chunk that fails to fetch fails the graph, naming the chunk', async () => {
+    const g = recorded('lucide-react@1.95.0.json.gz');
+    const missing = Object.keys(g.modules).find((u) => u.endsWith('/context.mjs'))!;
+    const modules = { ...g.modules };
+    delete modules[missing];
+    await expect(fetchEsmFallbackGraph(g.entry, replay({ ...g, modules }), transpile)).rejects.toThrow(
+      `esm.sh chunk ${missing} could not be fetched: HTTP 404`,
+    );
+  }, 60000);
+
+  it('refuses a module that imports from another origin', async () => {
+    const fetcher: EsmFallbackFetcher = async () => 'export * from "//evil.example/x.mjs";';
+    await expect(fetchEsmFallbackGraph('https://esm.sh/p@1.0.0', fetcher, transpile)).rejects.toThrow(
+      'imports https://evil.example/x.mjs, outside https://esm.sh',
+    );
   });
 
-  it('throws when the module still references esm.sh-internal chunks', async () => {
-    const fetcher: EsmFallbackFetcher = async () => 'import x from "/chunk-abc.mjs";\nexport default x;';
-    await expect(fetchEsmFallbackSource('https://esm.sh/big@1.0.0', fetcher)).rejects.toThrow(/internal chunk/);
+  it(`stops past ${ESM_FALLBACK_MAX_MODULES} modules`, async () => {
+    // An endless chain: every chunk imports a new one. A stub transform keeps it fast.
+    const fetcher: EsmFallbackFetcher = async (url) => String(Number(url.match(/c(\d+)/)?.[1] ?? 0) + 1);
+    const chain = async (_path: string, n: string) => ({ code: `require("/c${n}.mjs")`, deps: [`/c${n}.mjs`] });
+    await expect(fetchEsmFallbackGraph('https://esm.sh/p@1.0.0', fetcher, chain)).rejects.toThrow(
+      `exceeds ${ESM_FALLBACK_MAX_MODULES} modules`,
+    );
+  });
+
+  it(`stops past ${ESM_FALLBACK_MAX_BYTES} bytes`, async () => {
+    const big = 'x'.repeat(ESM_FALLBACK_MAX_BYTES / 2 + 1);
+    const fetcher: EsmFallbackFetcher = async () => big;
+    const twoChunks = async (path: string) =>
+      path === 'index.js' ? { code: 'require("/b.mjs")', deps: ['/b.mjs'] } : { code: '', deps: [] };
+    await expect(fetchEsmFallbackGraph('https://esm.sh/p@1.0.0', fetcher, twoChunks)).rejects.toThrow(
+      `exceeds ${ESM_FALLBACK_MAX_BYTES} bytes`,
+    );
+  });
+
+  it('fails loud when a dependency has no require call to rewrite', async () => {
+    const odd = async () => ({ code: 'void 0;', deps: ['/x.mjs'] });
+    await expect(fetchEsmFallbackGraph('https://esm.sh/p@1.0.0', async () => '', odd)).rejects.toThrow(
+      'has no require("/x.mjs")',
+    );
   });
 });
 
 describe('synthesizeEsmFallbackModule', () => {
-  it('packages the transpiled CJS as main with its require() deps', () => {
-    const mod = synthesizeEsmFallbackModule('lucide-react', '^1.21.0', 'module.exports = {};', ['react']);
+  it('packages every transpiled file, index.js as main, each with its require() deps', () => {
+    const mod = synthesizeEsmFallbackModule('lucide-react', '1.95.0', [
+      { path: 'index.js', code: 'module.exports = require("./esm/1-Icon.js");', deps: ['./esm/1-Icon.js'] },
+      { path: 'esm/1-Icon.js', code: 'module.exports = {};', deps: ['react'] },
+    ]);
     expect(JSON.parse((mod.f['package.json'] as ICDNModuleFile).c)).toMatchObject({
       name: 'lucide-react',
       main: 'index.js',
     });
     const index = mod.f['index.js'] as ICDNModuleFile;
     expect(index.t).toBe(true);
-    expect(index.d).toEqual(['react']);
+    expect(index.d).toEqual(['./esm/1-Icon.js']);
+    expect((mod.f['esm/1-Icon.js'] as ICDNModuleFile).d).toEqual(['react']);
   });
 });
 

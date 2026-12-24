@@ -23,11 +23,14 @@ const AMBIGUOUS_PATH_CHARACTERS = /[\\\0%?#]/;
 // `useContext`) crashed with a null dispatcher. Sharing React via the bundler's
 // own resolution avoids that entirely — no import map, no global, no dual React.
 //
-// Scope: handles a package whose esm.sh output is a single self-contained module
-// (after following esm.sh's re-export stub) importing only the externalized,
-// already-resolved deps — the common "newer version of a leaf library" case.
-// A multi-internal-chunk package throws the clear "could not resolve" error
-// rather than silently shipping a broken module.
+// Scope: esm.sh splits a package into internal chunks (its entry is a stub that
+// preloads them with side-effect imports and re-exports the root; the root imports
+// its siblings — lucide-react@1.95.0 is five modules). `fetchEsmFallbackGraph`
+// walks that graph, transpiling every module through the same shared-React chain
+// and pointing each internal `require` at the chunk's file inside the synthetic
+// package. The walk is bounded (module count, total bytes) and confined to the
+// esm.sh origin; past a bound, or on any chunk that fails, it throws the clear
+// "could not resolve" error rather than shipping a partial package.
 //
 // CSP: the BASELINE sandbox document (index.html) ships no CSP, and this is a
 // direct cross-origin fetch from the iframe (not parent-forwarded); esm.sh sends
@@ -59,99 +62,144 @@ export function isEsmInternal(spec: string): boolean {
   return spec.startsWith('/') || spec.startsWith('./') || spec.startsWith('../') || spec.startsWith(ESM_ORIGIN);
 }
 
-/** Every module specifier the source imports/re-exports (static + dynamic). */
-export function importedSpecifiers(src: string): string[] {
-  const specs: string[] = [];
-  const fromRe = /\bfrom\s*["']([^"']+)["']/g; // import ... from / export ... from
-  const dynRe = /\bimport\s*\(\s*["']([^"']+)["']\s*\)/g;
-  for (const re of [fromRe, dynRe]) {
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(src)) !== null) specs.push(m[1]);
-  }
-  return specs;
+/** The module-graph bounds of one fallback package. lucide-react@1.95.0 is five
+ *  modules and ~1 MB; these leave room for real packages while stopping a hostile
+ *  or runaway graph from spending the frame's network and memory. */
+export const ESM_FALLBACK_MAX_MODULES = 256;
+export const ESM_FALLBACK_MAX_BYTES = 32 * 1024 * 1024;
+
+/** One transpiled module of a fallback package: its path inside the package, its
+ *  CommonJS code, and the specifiers it `require()`s. */
+export interface EsmFallbackFile {
+  path: string;
+  code: string;
+  deps: string[];
 }
 
-/** If `src` is a pure esm.sh re-export stub (only `export * / {…} from "<one
- *  internal url>"`, no other code), return that internal URL; else null. esm.sh's
- *  package entry is such a stub pointing at the real `.mjs`. */
-export function parseReexportStub(src: string): string | null {
-  const stripped = src
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/^\s*\/\/[^\n]*$/gm, '')
-    .trim();
-  if (!stripped) return null;
-  const targets = new Set<string>();
-  for (const stmt of stripped
-    .split(';')
-    .map((s) => s.trim())
-    .filter(Boolean)) {
-    const m = stmt.match(/^export\s+(?:\*(?:\s+as\s+\w+)?|\{[^}]*\})\s+from\s*["']([^"']+)["']$/);
-    if (!m) return null; // any non-reexport statement → not a stub
-    targets.add(m[1]);
-  }
-  if (targets.size !== 1) return null;
-  const url = [...targets][0];
-  return isEsmInternal(url) ? new URL(url, ESM_ORIGIN).href : null;
+/** The per-file transpile the registry runs (the shared chain, `transformFile`),
+ *  given the module's package-relative path. Throws on a transpile error. */
+export type EsmFallbackTransform = (path: string, source: string) => Promise<{ code: string; deps: string[] }>;
+
+/** The path a chunk lands at inside the synthetic package: a flat `esm/` directory,
+ *  numbered in discovery order (the number keeps two chunks with one basename
+ *  apart), named after the URL's last segment for readable stacks. */
+function chunkPath(index: number, url: URL): string {
+  const last = url.pathname.split('/').filter(Boolean).pop() ?? 'chunk';
+  const base =
+    last
+      .replace(/\.m?js$/, '')
+      .replace(/[^A-Za-z0-9_.-]/g, '_')
+      .slice(0, 60) || 'chunk';
+  return `esm/${index}-${base}.js`;
+}
+
+/** `to` relative to the directory of `from`, both package-relative, as a `./` or `../` specifier. */
+function relativeSpecifier(from: string, to: string): string {
+  const fromDir = from.split('/').slice(0, -1);
+  const toParts = to.split('/');
+  let common = 0;
+  while (common < fromDir.length && common < toParts.length - 1 && fromDir[common] === toParts[common]) common++;
+  const up = fromDir.length - common;
+  const rest = toParts.slice(common).join('/');
+  return up === 0 ? `./${rest}` : `${'../'.repeat(up)}${rest}`;
 }
 
 /**
- * Fetch the package's esm.sh source, following re-export stubs to the real
- * module. Returns a single source whose only imports are bare (externalized)
- * specifiers. Throws if it still references esm.sh-internal chunks (multi-module
- * package — out of scope for the single-module fallback).
+ * Fetch and transpile a package's esm.sh module graph from its entry URL. The
+ * entry becomes `index.js`; every esm.sh-internal module it reaches becomes a file
+ * under `esm/`. Which modules a file reaches is read from the TRANSPILER's
+ * dependency list (a real parse — a regex scan of minified esm.sh output finds
+ * `from"` inside string literals), resolved against the importing module's URL;
+ * each internal `require("<spec>")` in the compiled code is rewritten to the
+ * relative path of its file. Bare specifiers (the externalized deps) are left for
+ * the bundler to resolve to the shared instances.
+ *
+ * Throws, naming the cause, when a chunk fails to fetch or transpile, when the
+ * graph leaves the esm.sh origin, when a dependency has no `require` call to
+ * rewrite, or past `ESM_FALLBACK_MAX_MODULES` / `ESM_FALLBACK_MAX_BYTES`. Never
+ * returns a partial graph.
  */
-export async function fetchEsmFallbackSource(
+export async function fetchEsmFallbackGraph(
   entryUrl: string,
   fetcher: EsmFallbackFetcher,
-  maxHops = 8,
-): Promise<string> {
-  let url = entryUrl;
-  let src = await fetcher(url);
-  for (let hop = 0; hop < maxHops; hop++) {
-    const next = parseReexportStub(src);
-    if (!next) break;
-    url = next;
-    src = await fetcher(url);
+  transform: EsmFallbackTransform,
+): Promise<EsmFallbackFile[]> {
+  const origin = new URL(ESM_ORIGIN).origin;
+  const paths = new Map<string, string>([[entryUrl, 'index.js']]);
+  const queue = [entryUrl];
+  const files: EsmFallbackFile[] = [];
+  let bytes = 0;
+  while (queue.length) {
+    const url = queue.shift()!;
+    const path = paths.get(url)!;
+    let source: string;
+    try {
+      source = await fetcher(url);
+    } catch (err) {
+      throw new Error(`esm.sh chunk ${url} could not be fetched: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    bytes += source.length;
+    if (bytes > ESM_FALLBACK_MAX_BYTES) {
+      throw new Error(`esm.sh module graph exceeds ${ESM_FALLBACK_MAX_BYTES} bytes (at ${url})`);
+    }
+    const transformed = await transform(path, source);
+    let code = transformed.code;
+    const deps: string[] = [];
+    for (const spec of transformed.deps) {
+      if (!isEsmInternal(spec)) {
+        deps.push(spec);
+        continue;
+      }
+      const target = new URL(spec, url);
+      if (target.origin !== origin) {
+        throw new Error(`esm.sh module ${url} imports ${target.href}, outside ${ESM_ORIGIN}`);
+      }
+      let targetPath = paths.get(target.href);
+      if (!targetPath) {
+        if (paths.size >= ESM_FALLBACK_MAX_MODULES) {
+          throw new Error(`esm.sh module graph exceeds ${ESM_FALLBACK_MAX_MODULES} modules (at ${target.href})`);
+        }
+        targetPath = chunkPath(paths.size, target);
+        paths.set(target.href, targetPath);
+        queue.push(target.href);
+      }
+      const relative = relativeSpecifier(path, targetPath);
+      const call = `require(${JSON.stringify(spec)})`;
+      if (!code.includes(call)) {
+        throw new Error(`esm.sh module ${url}: the compiled code has no ${call} to point at ${relative}`);
+      }
+      code = code.split(call).join(`require(${JSON.stringify(relative)})`);
+      deps.push(relative);
+    }
+    files.push({ path, code, deps: [...new Set(deps)] });
   }
-  const internal = importedSpecifiers(src).filter(isEsmInternal);
-  if (internal.length) {
-    throw new Error(
-      `esm.sh module spans ${internal.length} internal chunk(s) (e.g. "${internal[0]}"); ` +
-        `the single-module fallback can't inline it`,
-    );
-  }
-  return src;
+  return files;
 }
 
-/** Path the synthetic fallback package is mounted at (its transpile path also
- *  selects the PLAIN chain — under /node_modules, so no react-refresh wrap). */
-export const esmFallbackModulePath = (name: string): string => `/node_modules/${name}/index.js`;
-
-/** Path a materialized fallback SUBPATH lands at — the one spelling shared by
- *  the registry's materialization write and the bundler's CachedFS negative
- *  drop, whose byte-for-byte agreement the retry depends on (R3-820 round 1). */
+/** Path a fallback package file lands at — the one spelling shared by the root
+ *  graph's transpile paths, the registry's subpath materialization write and the
+ *  bundler's CachedFS negative drop, whose byte-for-byte agreement the retry
+ *  depends on (R3-820 round 1). */
 export const esmFallbackSubpathPath = (name: string, subpath: string): string => `/node_modules/${name}/${subpath}`;
 
 /**
  * Shape the transpiled fallback as an `ICDNModule` so it flows through the normal
- * NodeModule → RegistryFS → resolution path. `code` is already CJS (transpiled by
- * the shared chain); `deps` are its bare `require()` specifiers (e.g. `react`),
- * resolved by the bundler to the shared instances. `t: true` keeps it from being
- * re-transpiled.
+ * NodeModule → RegistryFS → resolution path. Each file's `code` is already CJS
+ * (transpiled by the shared chain); its `deps` are its `require()` specifiers —
+ * bare ones (e.g. `react`) resolve to the shared instances, relative ones to the
+ * package's own `esm/` chunks. `index.js` is the entry. `t: true` keeps the files
+ * from being re-transpiled.
  */
 export function synthesizeEsmFallbackModule(
   name: string,
   range: string,
-  code: string,
-  deps: readonly string[],
+  files: ReadonlyArray<EsmFallbackFile>,
 ): ICDNModule {
-  return {
-    f: {
-      'package.json': { c: JSON.stringify({ name, version: range, main: 'index.js' }), d: [], t: true },
-      'index.js': { c: code, d: [...deps], t: true },
-    },
-    m: [],
+  const f: ICDNModule['f'] = {
+    'package.json': { c: JSON.stringify({ name, version: range, main: 'index.js' }), d: [], t: true },
   };
+  for (const file of files) f[file.path] = { c: file.code, d: [...file.deps], t: true };
+  return { f, m: [] };
 }
 
 /**

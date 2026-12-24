@@ -45,10 +45,11 @@ beforeAll(async () => {
   mockedFetchManifest.mockResolvedValue([]); // the primary CDN drops csv-parse
   mockedFetchModule.mockResolvedValue({ f: {}, m: [] });
   h = await createBundlerHarness(FIXTURE, { forCompile: true });
-  // Only csv-parse spans an internal chunk; the preset's own additions load as one module.
-  h.bundler.moduleRegistry.setEsmFallbackFetcher(async (url) =>
-    url.includes('/csv-parse@') ? MULTI_CHUNK_ENTRY : 'export default {};\n',
-  );
+  // Only csv-parse fails (its chunk answers 404); the preset's own additions load as one module.
+  h.bundler.moduleRegistry.setEsmFallbackFetcher(async (url) => {
+    if (url.includes('/csv-parse@7.0.3/')) throw new Error(`HTTP 404 fetching ${url}`);
+    return url.includes('/csv-parse@') ? MULTI_CHUNK_ENTRY : 'export default {};\n';
+  });
   const evaluate = await h.bundler.compile();
   (evaluate as () => unknown)();
 }, 120000);
@@ -72,7 +73,7 @@ describe('R3-1383 — compile() and evaluate with a failed declared dependency',
   it('importing it fails at evaluation with the recorded esm.sh error', async () => {
     const load = g.__loadCsv as () => Promise<unknown>;
     await expect(load()).rejects.toThrow(
-      /^Could not resolve "csv-parse@\^7\.0\.3" from the package CDN, and the esm\.sh fallback .*internal chunk/s,
+      /^Could not resolve "csv-parse@\^7\.0\.3" from the package CDN, and the esm\.sh fallback .*could not be fetched: HTTP 404/s,
     );
   });
 });

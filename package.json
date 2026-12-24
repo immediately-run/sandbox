@@ -47,6 +47,7 @@
     "check:verify-parity": "node scripts/check-verify-parity.mjs --self-test && node scripts/check-verify-parity.mjs",
     "verify": "npm run check:lock-version && npm run check:verify-parity && npm run check:pins && npm run check:lockfile-installable && npm run lint && npm run format:check && npm run check:format-staged && npm run check:clones && npm run check:unused && npm run check:comment-refs && npm run check:untested && npm run check:toolchain-hash && npm run typecheck && npm run protocol:check && npm run protocol:selftest && npm run check:dist-documents:selftest && npm test -- --forceExit && npm run build",
     "drill:m3-csp": "node scripts/m3-csp-drill.mjs",
+    "record:esm-graph": "node scripts/record-esm-graph.mjs",
     "deploy": "firebase deploy",
     "drill:test-realm": "node scripts/test-realm-drill.mjs",
     "check:dist-documents": "node scripts/check-dist-documents.mjs",
@@ -85,7 +86,7 @@
   },
   "dependencies": {
     "@babel/standalone": "7.27.0",
-    "@immediately-run/mdx-plugins": "0.5.0",
+    "@immediately-run/mdx-plugins": "0.8.1",
     "@immediately-run/platform-constants": "0.23.0",
     "@immediately-run/sandbox-protocol": "0.30.0",
     "@immediately-run/transpiler": "0.13.0",
