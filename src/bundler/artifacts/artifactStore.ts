@@ -2,6 +2,7 @@ import { APP_ROOT, MANIFEST_SIDECAR_PATH } from '../../fsLayout';
 import { selfHostEntry, type SelfHostIndex } from './selfHostIndex';
 import { deriveFrontmatter } from '../frontmatterRow';
 import { isFrontmatterSource } from '../frontmatterSource';
+import { isNotFoundError } from '../../FileSystem/CachedFS';
 import {
   MDX_METADATA_SIDECAR_PATH,
   type MdxMetadataRejection,
@@ -346,8 +347,10 @@ export class ArtifactStore {
     let raw: string;
     try {
       raw = await this.fs.readFileAsync(`${root}${INDEX_REPO_PATH}`);
-    } catch {
-      return 'absent';
+    } catch (err) {
+      // Only a missing index says nothing about the sidecar. After any other failure
+      // (a timed-out request, for one) its stamp is unknown, so no row may be seeded.
+      return isNotFoundError(err) ? 'absent' : 'unreadable';
     }
     try {
       return parseArtifactIndex(JSON.parse(raw)) ?? 'unreadable';
@@ -758,7 +761,7 @@ export class ArtifactStore {
     }
     // §4 fall-through: the rows are what the stamped toolchain's parser returned, and this
     // runtime's may return others for the same bytes, so a mismatch refuses them all, as it
-    // does the root's artifacts. An index that does not parse refuses both too: its stamp
+    // does the root's artifacts. An index that fails to read or parse refuses both too: its stamp
     // proves nothing. A root with a sidecar and no index (`--no-artifacts`) has no stamp to
     // compare, and seeds.
     const index = await this.indexFor(root);
