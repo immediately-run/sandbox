@@ -162,7 +162,10 @@ export class RegistryFS extends FileSystem {
 
     let promise = this.inflight.get(path);
     if (!promise) {
-      promise = this.fetchFile(moduleName!, module.version, relPath)
+      // A package the host has hashes for is read through its checked copy (IR-150).
+      const read =
+        this.registry.readPinned(moduleName!, relPath) ?? this.fetchFile(moduleName!, module.version, relPath);
+      promise = read
         .then((content) => {
           this.contentCache.set(path, content);
           return content;

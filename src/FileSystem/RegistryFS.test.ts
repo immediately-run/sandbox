@@ -5,11 +5,11 @@ import { NodeModule } from '../bundler/module-registry/NodeModule';
 import { CDNModuleFileType } from '../bundler/module-registry/module-cdn';
 import { RegistryFS, RegistryFileFetcher } from './RegistryFS';
 
-/** Build a `ModuleRegistry`-shaped stub carrying only `modules` (all RegistryFS reads). */
+/** Build a `ModuleRegistry`-shaped stub of what RegistryFS reads, with no hashed package. */
 function stubRegistry(modules: NodeModule[]): ModuleRegistry {
   const map = new Map<string, NodeModule>();
   for (const m of modules) map.set(m.name, m);
-  return { modules: map } as unknown as ModuleRegistry;
+  return { modules: map, readPinned: () => undefined } as unknown as ModuleRegistry;
 }
 
 const inlined = (content: string): CDNModuleFileType => ({ c: content, d: [], t: false });

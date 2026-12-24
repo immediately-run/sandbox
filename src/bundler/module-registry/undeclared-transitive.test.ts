@@ -227,7 +227,7 @@ describe('ModuleRegistry dist-declared transitive rescue (R3-1203)', () => {
     await r.preloadModules();
 
     expect(esmCalls.filter((u) => u.includes('streamparser@*'))).toHaveLength(1); // rescued once, not re-fetched
-    expect(r.manifest.filter((d) => d.n === '@codemirror/streamparser')).toHaveLength(1);
+    expect(r.modules.has('@codemirror/streamparser')).toBe(true);
     warn.mockRestore();
   });
 
