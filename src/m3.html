@@ -68,9 +68,18 @@
           watch(root, selectInRoot);
           return root;
         });
-        for (const target of [Element.prototype, ShadowRoot.prototype, Document]) {
-          for (const name of Object.getOwnPropertyNames(target)) {
-            if (/HTMLUnsafe$/.test(name)) lock(target, name, undefined);
+        // The methods that write markup can make a shadow tree that is not watched, whether or not
+        // they are named unsafe. `innerHTML`, `insertAdjacentHTML` and `DOMParser` cannot. Browsers
+        // keep adding such methods, so look on every interface. A new one with another name still
+        // gets past this script: only running the job in a Worker, which has no DOM, closes that.
+        const writesMarkup = /^(?:set|parse|append|prepend|before|after|replaceWith|stream).*HTML/;
+        for (const type of Object.getOwnPropertyNames(window)) {
+          const { value } = Object.getOwnPropertyDescriptor(window, type);
+          if (typeof value !== 'function') continue;
+          for (const target of [value, value.prototype]) {
+            for (const name of target ? Object.getOwnPropertyNames(target) : []) {
+              if (writesMarkup.test(name)) lock(target, name, undefined);
+            }
           }
         }
         for (const name of ['write', 'writeln']) lock(Document.prototype, name, undefined);

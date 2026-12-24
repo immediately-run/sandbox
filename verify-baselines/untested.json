@@ -7,7 +7,7 @@
     "src/FileSystem/raceTolerance.ts": 17,
     "src/FileSystem/readOnlyMounts.ts": 13,
     "src/bundler/artifacts/artifactStore.ts": 2,
-    "src/bundler/bundler.ts": 92,
+    "src/bundler/bundler.ts": 87,
     "src/bundler/entryPoint.ts": 2,
     "src/bundler/module-registry/cdnLayoutResolve.ts": 1,
     "src/bundler/module-registry/esm-fallback.ts": 3,

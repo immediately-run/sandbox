@@ -14,6 +14,28 @@ interface JobWindow {
   [name: string]: any;
 }
 
+/** The methods of Chromium 159 that parse markup, which jsdom lacks, and one on an interface that
+ *  no browser has yet. */
+const markupMethods = (window: any): [object, string[]][] => {
+  const withForms = (names: string[]) =>
+    names.flatMap((name) => [name, `stream${name[0].toUpperCase()}${name.slice(1)}`].flatMap((n) => [n, `${n}Unsafe`]));
+  const inside = [
+    ...withForms(['appendHTML', 'prependHTML']),
+    'setHTML',
+    'setHTMLUnsafe',
+    'streamHTML',
+    'streamHTMLUnsafe',
+  ];
+  const beside = withForms(['beforeHTML', 'afterHTML', 'replaceWithHTML']);
+  return [
+    [window.Element.prototype, [...inside, ...beside]],
+    [window.ShadowRoot.prototype, inside],
+    [window.CharacterData.prototype, beside],
+    [window.Document, ['parseHTML', 'parseHTMLUnsafe']],
+    [window.LaterInterface.prototype, ['appendHTML']],
+  ];
+};
+
 /** The hardened document as the browser parses it, with the page scripts jsdom lacks. */
 const load = (query: string): JobWindow => {
   const dom = new JSDOM(html, {
@@ -23,8 +45,12 @@ const load = (query: string): JobWindow => {
       for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel', 'RTCIceTransport']) {
         Object.defineProperty(window, name, { value: class {}, writable: true, configurable: true });
       }
-      for (const target of [window.Element.prototype, window.ShadowRoot.prototype]) target.setHTMLUnsafe = () => {};
-      window.Document.parseHTMLUnsafe = () => {};
+      window.LaterInterface = class {};
+      for (const [target, names] of markupMethods(window)) {
+        for (const name of names) {
+          Object.defineProperty(target, name, { value: () => {}, writable: true, configurable: true });
+        }
+      }
     },
   });
   return dom.window as unknown as JobWindow;
@@ -74,11 +100,25 @@ describe('the script of m3.html (ASYNC_EXECUTION_SPEC R-AX-41): network the poli
       expect(frame.parentNode).toBeNull();
       expect((root as { clonable?: boolean }).clonable).not.toBe(true);
 
-      expect((host as any).setHTMLUnsafe).toBeUndefined();
-      expect((root as any).setHTMLUnsafe).toBeUndefined();
-      expect(window.Document.parseHTMLUnsafe).toBeUndefined();
       expect(document.write).toBeUndefined();
       expect(document.writeln).toBeUndefined();
+    });
+
+    it('takes every method that can write a shadow tree as markup, and no other', () => {
+      const window = load('?unattended=1');
+      for (const [target, names] of markupMethods(window)) {
+        for (const name of names) {
+          expect([name, Object.getOwnPropertyDescriptor(target, name)]).toEqual([
+            name,
+            { value: undefined, writable: false, configurable: false, enumerable: false },
+          ]);
+        }
+      }
+      const element = window.document.createElement('div');
+      element.innerHTML = '<b></b>';
+      element.insertAdjacentHTML('beforeend', '<i></i>');
+      expect(element.outerHTML).toBe('<div><b></b><i></i></div>');
+      expect(window.document.implementation.createHTMLDocument('').body).not.toBeNull();
     });
 
     it('still removes one after the job replaces what the script uses', async () => {

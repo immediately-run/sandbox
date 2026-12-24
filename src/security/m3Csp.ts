@@ -27,7 +27,10 @@
  * the page names. The first script of `m3.html` takes the constructors away.
  * `frame-src 'none'` does not refuse a nested `srcdoc` or `javascript:` document,
  * which inherits this policy but has constructors of its own; that script removes
- * nested frames in an unattended run only.
+ * nested frames in an unattended run only. That is a script working against a job that shares
+ * its page, not a boundary: reviews have bypassed it more than once, and the next DOM method
+ * that makes a shadow tree may do so again. Running the job in a Worker, which has no DOM,
+ * is the fix.
  *
  * Connection hints are NOT guarded, here or by that script. Chrome looks up and connects
  * to the host of a `<link rel="preconnect">` that a page inserts without consulting any

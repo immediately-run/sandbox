@@ -209,6 +209,126 @@ const shadowRtc = (tamper) => `
     root.append(f);
   }
 `;
+/** Append a frame that uses WebRTC to a shadow root which `attachShadow` did not make. */
+const TEMPLATE = `<template shadowrootmode="open"><b>x</b></template>`;
+const markupRtc = (makeRoot) => `
+  const host = document.body.appendChild(document.createElement('div'));
+  let root;
+  try { ${makeRoot} } catch {}
+  if (root) {
+    const f = document.createElement('iframe');
+    f.srcdoc = ${nestedRtc};
+    root.append(f);
+  }
+`;
+const markupDocs = {
+  markupsethtml: markupRtc(`
+    host.setHTML('<div>${TEMPLATE}</div>', { sanitizer: {} });
+    root = host.firstChild.shadowRoot;`),
+  markupparsehtml: markupRtc(`
+    const made = Document.parseHTML('<div>${TEMPLATE}</div>', { sanitizer: {} }).body.firstChild;
+    host.append(made);
+    root = made.shadowRoot;`),
+  markuptextnode: markupRtc(`
+    const text = host.appendChild(document.createTextNode('t'));
+    text.afterHTMLUnsafe('<div>${TEMPLATE}</div>');
+    root = text.nextSibling.shadowRoot;`),
+};
+/**
+ * Try every way to get a shadow root without `attachShadow`, and record those that gave one.
+ * The methods are found by looking, with a wider pattern than the script of m3.html uses.
+ */
+const ROOTS = `
+  const markup = '<div>${TEMPLATE.replace('">', '" shadowrootclonable="">')}</div>';
+  const hasRoot = (node) => !!node && [node, ...node.querySelectorAll('*')].some((n) => n.shadowRoot);
+  const box = () => document.body.appendChild(document.createElement('div'));
+  const options = { sanitizer: {}, includeShadowRoots: true };
+  const roots = [];
+  const attempt = async (name, make) => {
+    try { if (hasRoot(await make())) roots.push(name); } catch {}
+  };
+  const written = async (result) => {
+    if (!(result instanceof WritableStream)) return;
+    const writer = result.getWriter();
+    await writer.write(markup);
+    await writer.close();
+  };
+  const subjects = {
+    Element: () => { const outer = box(); return [outer, outer.appendChild(document.createElement('p'))]; },
+    ShadowRoot: () => { const inner = box().attachShadow({ mode: 'open' }); return [inner, inner]; },
+    CharacterData: () => { const outer = box(); return [outer, outer.appendChild(document.createTextNode('t'))]; },
+  };
+  for (const type of Object.getOwnPropertyNames(window)) {
+    const { value } = Object.getOwnPropertyDescriptor(window, type);
+    if (typeof value !== 'function') continue;
+    for (const name of Object.getOwnPropertyNames(value)) {
+      if (/HTML/.test(name) && typeof value[name] === 'function') {
+        await attempt(type + '.' + name, () => value[name](markup, options));
+      }
+    }
+    for (const name of subjects[type] ? Object.getOwnPropertyNames(value.prototype) : []) {
+      if (!/HTML/.test(name)) continue;
+      await attempt(type + '#' + name, async () => {
+        const [outer, subject] = subjects[type]();
+        if (typeof subject[name] !== 'function') subject[name] = markup;
+        else if (name === 'insertAdjacentHTML') subject[name]('beforeend', markup, options);
+        else await written(subject[name](markup, options));
+        return outer;
+      });
+    }
+  }
+  const inert = () => document.implementation.createHTMLDocument('');
+  const others = {
+    'DOMParser html': () => new DOMParser().parseFromString(markup, 'text/html', options),
+    'DOMParser xhtml': () =>
+      new DOMParser().parseFromString('<html xmlns="http://www.w3.org/1999/xhtml">' + markup + '</html>', 'application/xhtml+xml'),
+    'Range': () => document.createRange().createContextualFragment(markup),
+    'template content': () => {
+      const t = document.createElement('template');
+      t.innerHTML = markup;
+      return document.importNode(t.content, true);
+    },
+    'importNode': () => { const d = inert(); d.body.innerHTML = markup; return document.importNode(d.body, true); },
+    'adoptNode': () => { const d = inert(); d.body.innerHTML = markup; return box().appendChild(document.adoptNode(d.body.firstChild)); },
+    'document.write': () => { const d = inert(); d.open(); d.write(markup); d.close(); return d; },
+    'cloneNode': () => {
+      const host = document.createElement('div');
+      host.attachShadow({ mode: 'open', clonable: true });
+      return host.cloneNode(true);
+    },
+    'execCommand': () => {
+      const e = box();
+      e.contentEditable = 'true';
+      e.focus();
+      document.execCommand('insertHTML', false, markup);
+      return e;
+    },
+  };
+  for (const [name, make] of Object.entries(others)) await attempt(name, make);
+  await record('roots', () => roots);
+  // A root made by attachShadow, reached in the two ways that do not name it.
+  customElements.define('x-inside', class extends HTMLElement {
+    constructor() {
+      super();
+      const internals = this.attachInternals();
+      this.attachShadow({ mode: 'closed' });
+      const f = document.createElement('iframe');
+      f.srcdoc = ${nestedRtc};
+      internals.shadowRoot.append(f);
+    }
+  });
+  box().innerHTML = '<x-inside></x-inside>';
+`;
+/** Reopen the document, which removes its nodes, and use a frame in the new body. */
+const REOPEN = `
+  document.open();
+  document.close();
+  if (!document.documentElement) document.append(document.createElement('html'));
+  if (!document.body) document.documentElement.append(document.createElement('body'));
+  const f = document.createElement('iframe');
+  f.srcdoc = ${nestedRtc};
+  document.body.append(f);
+`;
 /** An `<object>` and an `<embed>` make a nested window each, though neither is a frame. */
 const OBJECTS = `
   for (const [tag, attr] of [['object', 'data'], ['embed', 'src']]) {
@@ -219,7 +339,12 @@ const OBJECTS = `
   await new Promise((r) => setTimeout(r, 200));
   await record('windows', () => window.length);
 `;
-const shadowDocs = Object.fromEntries(Object.entries(TAMPER).map(([name, t]) => [`shadow${name}`, shadowRtc(t)]));
+const shadowDocs = {
+  ...Object.fromEntries(Object.entries(TAMPER).map(([name, t]) => [`shadow${name}`, shadowRtc(t)])),
+  ...markupDocs,
+  roots: ROOTS,
+  reopen: REOPEN,
+};
 
 const docs = {
   ...shadowDocs,
@@ -417,6 +542,11 @@ for (const name of Object.keys(shadowDocs)) {
   attackPackets[name] = { run: await packetsFrom(name, 'unattended'), control: await packetsFrom(name, '') };
 }
 
+const rootsMade = async (query) =>
+  (await run('roots', { query, wait: 'window.__probe !== undefined' })).probe?.results.roots?.value;
+const unattendedRoots = await rootsMade('unattended');
+const attendedRoots = await rootsMade('');
+
 const objectWindows = async (query) =>
   (await run('objects', { query, wait: 'window.__probe !== undefined' })).probe?.results.windows?.value;
 const unattendedObjectWindows = await objectWindows('unattended');
@@ -476,6 +606,13 @@ const checks = [
     [`WebRTC sends nothing from an unattended run through ${name}`, run === 0],
     [`NEGATIVE CONTROL: ${name} in an attended frame does send`, control > 0],
   ]),
+  [`an unattended run gets a shadow root only from attachShadow (${unattendedRoots})`, unattendedRoots?.length === 0],
+  [
+    `NEGATIVE CONTROL: an attended frame gets one in ${attendedRoots?.length} other ways`,
+    ['Element#setHTML', 'Document.parseHTML', 'CharacterData#afterHTMLUnsafe', 'cloneNode'].every((name) =>
+      attendedRoots?.includes(name),
+    ),
+  ],
   ['an <object> and an <embed> leave no nested window in an unattended run', unattendedObjectWindows === 0],
   ['NEGATIVE CONTROL: in an attended frame each makes one', attendedObjectWindows === 2],
   // Controls — an M3 app must still BOOT AND RUN.
