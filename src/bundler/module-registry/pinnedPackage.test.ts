@@ -1,5 +1,6 @@
 import { PLATFORM_PACKAGES } from '@immediately-run/transpiler';
 
+import { retryFetch } from '../../utils/fetch';
 import type { Bundler } from '../bundler';
 import { npmTarballUrl, unpkgFileUrl } from '../moduleOrigins';
 import { SelfHostResolutionError } from '../registryResolvedModules';
@@ -8,12 +9,18 @@ import { ModuleRegistry } from './index';
 import { bundledIndexPath, bundledPackagePath } from './bundledPackages';
 import { fetchManifest, fetchModule } from './module-cdn';
 import { unpackNpmTarball } from './npmTarball';
+import { nativePinnedFetcher } from './pinnedPackage';
 
 jest.mock('./module-cdn', () => ({
   ...jest.requireActual('./module-cdn'),
   fetchManifest: jest.fn(),
   fetchModule: jest.fn(),
 }));
+jest.mock('../../utils/fetch', () => ({
+  ...jest.requireActual('../../utils/fetch'),
+  retryFetch: jest.fn(),
+}));
+const mockedRetryFetch = retryFetch as jest.MockedFunction<typeof retryFetch>;
 const cdnManifest = fetchManifest as jest.MockedFunction<typeof fetchManifest>;
 const cdnModule = fetchModule as jest.MockedFunction<typeof fetchModule>;
 
@@ -300,6 +307,14 @@ describe('packages the host has hashes for (IR-150)', () => {
       expect(npm.requested).toEqual([]);
     });
 
+    it('refuses to boot when an indexed copy cannot be read', async () => {
+      const { [bundledIndexPath()]: index } = zipWith(REB, jsonCopy(PLATFORM_FILES[REB]));
+      const reg = registry({ [bundledIndexPath()]: index });
+      await expect(boot(reg, { [REB]: v(REB) })).rejects.toThrow('failed integrity verification (zip copy)');
+      expect(mismatchEvents()).toEqual([`[security] sdk-integrity:mismatch ${REB}`]);
+      expect(npm.requested).toEqual([]);
+    });
+
     it("ignore an older zip's copy, which has the CDN's form", async () => {
       const reg = registry(zipWith(REB, new Uint8Array([0x80]), 'packages'));
       await boot(reg, { [REB]: v(REB) });
@@ -323,6 +338,15 @@ describe('packages the host has hashes for (IR-150)', () => {
       await boot(reg, { [REB]: v(REB) });
       expect(cdnModule).toHaveBeenCalledWith(REB, v(REB));
     });
+  });
+});
+
+describe('nativePinnedFetcher', () => {
+  it('returns the bytes as npm serves them, and gives the cache their hash', async () => {
+    const bytes = new Uint8Array([0, 0x80, 0xff]);
+    mockedRetryFetch.mockResolvedValue({ arrayBuffer: async () => bytes.slice().buffer } as Response);
+    expect(await nativePinnedFetcher(rebUrl, 'sha384-x')).toEqual(bytes);
+    expect(mockedRetryFetch.mock.calls).toEqual([[rebUrl, expect.objectContaining({ pinnedSri: 'sha384-x' })]]);
   });
 });
 
