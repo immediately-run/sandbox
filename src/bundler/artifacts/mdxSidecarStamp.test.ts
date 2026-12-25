@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { CONTRIBUTE_MANIFEST_PATH } from '@immediately-run/platform-constants';
+
 import { ARTIFACTS_DIR } from './artifactIndex';
 import { getEmbeddedToolchain } from './embeddedToolchain';
 import {
@@ -45,6 +47,14 @@ const UNREADABLE: [string, string][] = [
 const withoutIndex = (zip: Zip): Zip =>
   Object.fromEntries(Object.entries(zip).filter(([path]) => path !== INDEX && !path.includes('/transpiled/')));
 
+const withCode = (code: string): Error => Object.assign(new Error(code), { code });
+/** What one read rejects with when it fails in passing. */
+const PASSING_FAILURES: [string, Error][] = [
+  ['a TypeError', new TypeError('Cannot perform Construct on a detached ArrayBuffer')],
+  ['EIO', withCode('EIO')],
+  ['ETIMEDOUT', withCode('ETIMEDOUT')],
+];
+
 const SEEDED_LIST = { excerpt: '\nThe teaser.\n\n' };
 const LIVE_LIST = { frontmatterRejected: expect.objectContaining({ kind: 'not-a-map' }) };
 const SEEDED_POST = { title: 'Hello', tags: ['a'] };
@@ -66,6 +76,18 @@ describe('R3-1354 — the sidecar honours its root’s toolchain stamp', () => {
   });
   const said = () =>
     warn.mock.calls.map((c) => c.join(' ')).filter((line) => line.includes('cannot be tied to this toolchain'));
+  /** Reject the first read of `target` with `err`; every other read is real. */
+  const failFirstRead = (target: string, err: Error): { failed: boolean } => {
+    const { fs } = h.bundler;
+    const readFile = fs.readFileAsync.bind(fs);
+    const read = { failed: false };
+    jest.spyOn(fs, 'readFileAsync').mockImplementation((path) => {
+      if (read.failed || path !== target) return readFile(path);
+      read.failed = true;
+      return Promise.reject(err);
+    });
+    return read;
+  };
 
   it('a mismatched stamp seeds no /app row: the tree is live-scanned, and the log says why', async () => {
     h = await createBundlerHarness(ZIP);
@@ -107,23 +129,19 @@ describe('R3-1354 — the sidecar honours its root’s toolchain stamp', () => {
     expect(said()[0]).toContain('artifact index cannot be read');
   });
 
-  it('an index whose read fails in passing proves no stamp: its rows are not seeded', async () => {
-    h = await createBundlerHarness(ZIP);
-    const { fs } = h.bundler;
-    const readFile = fs.readFileAsync.bind(fs);
-    let failed = false;
-    jest.spyOn(fs, 'readFileAsync').mockImplementation((path) => {
-      if (failed || path !== `/app/${INDEX}`) return readFile(path);
-      failed = true;
-      return Promise.reject(new TypeError('Cannot perform Construct on a detached ArrayBuffer'));
-    });
-    await h.bundler.preloadMDXMetadata();
+  it.each(PASSING_FAILURES)(
+    'an index whose read fails with %s proves no stamp: its rows are not seeded',
+    async (_, err) => {
+      h = await createBundlerHarness(ZIP);
+      const read = failFirstRead(`/app/${INDEX}`, err);
+      await h.bundler.preloadMDXMetadata();
 
-    expect(failed).toBe(true);
-    expect(lastMetadataOf(h).get('/app/content/list.mdx')).toEqual(LIVE_LIST);
-    expect(said()).toHaveLength(1);
-    expect(said()[0]).toContain('artifact index cannot be read');
-  });
+      expect(read.failed).toBe(true);
+      expect(lastMetadataOf(h).get('/app/content/list.mdx')).toEqual(LIVE_LIST);
+      expect(said()).toHaveLength(1);
+      expect(said()[0]).toContain('artifact index cannot be read');
+    },
+  );
 
   it('an index already known to be missing is as absent as on its first read', async () => {
     h = await createBundlerHarness(withoutIndex(ZIP));
@@ -180,5 +198,69 @@ describe('R3-1354 — the sidecar honours its root’s toolchain stamp', () => {
     // One stamp, one verdict, for both halves of the section.
     expect(artifacts.stampMismatches).toEqual([{ root: '/app', mismatch: metadata.staleToolchain }]);
     expect(read.mock.calls.filter(([path]) => path === `/app/${INDEX}`)).toHaveLength(1);
+  });
+
+  // IR-261 — the rows are checked against the manifest's hashes, so without it none can be used.
+  describe('a sidecar whose manifest is not there to check it', () => {
+    const MANIFEST = CONTRIBUTE_MANIFEST_PATH;
+    const { [MANIFEST]: _manifest, ...WITHOUT_MANIFEST } = restamped(ZIP);
+    const warned = () => warn.mock.calls.map((c) => c.join(' ')).filter((line) => line.includes('metadata sidecar'));
+    const expectLiveScan = (reason: string) => {
+      const meta = lastMetadataOf(h);
+      expect(meta.get('/app/content/list.mdx')).toEqual(LIVE_LIST);
+      expect(meta.get('/app/content/post.mdx')).toEqual(LIVE_POST);
+      expect(warned()).toEqual([expect.stringContaining(`unusable (${reason})`)]);
+      expect(h.sentMessages.find((m) => m.type === 'artifact-distrust')).toBeUndefined();
+    };
+
+    it.each(PASSING_FAILURES)('live-scans, and says so once, when its read fails with %s', async (_, err) => {
+      h = await createBundlerHarness(restamped(ZIP));
+      const read = failFirstRead(`/app/${MANIFEST}`, err);
+      await h.bundler.preloadMDXMetadata();
+
+      expect(read.failed).toBe(true);
+      expectLiveScan('manifest-unreadable');
+    });
+
+    it.each([
+      ['is truncated', ZIP[MANIFEST].slice(0, -20)],
+      ['has no list of files', '{}'],
+    ])('live-scans when it %s', async (_, manifest) => {
+      h = await createBundlerHarness({ ...restamped(ZIP), [MANIFEST]: manifest });
+      await h.bundler.preloadMDXMetadata();
+
+      expectLiveScan('manifest-unreadable');
+    });
+
+    it('live-scans when it is missing', async () => {
+      h = await createBundlerHarness(WITHOUT_MANIFEST);
+      await h.bundler.preloadMDXMetadata();
+
+      expectLiveScan('manifest-missing');
+    });
+
+    it('names the mount, while /app keeps its rows', async () => {
+      h = await createBundlerHarness(restamped(ZIP));
+      unmount = await mountInMemoryFs(MOUNT, restamped(ZIP));
+      h.bundler.artifactStore.addRoot(MOUNT);
+      failFirstRead(`${MOUNT}/${MANIFEST}`, withCode('EIO'));
+      await h.bundler.preloadMDXMetadata();
+
+      const meta = lastMetadataOf(h);
+      expect([...meta.keys()].filter((key) => key.startsWith(MOUNT))).toEqual([]);
+      expect(meta.get('/app/content/post.mdx')).toEqual(SEEDED_POST);
+      expect(warned()).toEqual([expect.stringContaining(`unusable (manifest-unreadable) for root ${MOUNT}`)]);
+    });
+
+    it('seeds no compiled file, and the store names the root only when the manifest is there', async () => {
+      const ctx = { dirtySet: new Set<string>(), writableLayer: new Set<string>() };
+      h = await createBundlerHarness(restamped(ZIP));
+      failFirstRead(`/app/${MANIFEST}`, withCode('EIO'));
+      expect(await h.bundler.artifactStore.seed(ctx)).toEqual({ seeded: 0, unreadableManifests: ['/app'] });
+      await h.teardown();
+
+      h = await createBundlerHarness(WITHOUT_MANIFEST);
+      expect(await h.bundler.artifactStore.seed(ctx)).toEqual({ seeded: 0 });
+    });
   });
 });
