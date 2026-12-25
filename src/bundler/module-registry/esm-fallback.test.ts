@@ -358,6 +358,14 @@ describe('fetchEsmFallbackGraph — the recorded esm.sh graphs', () => {
     );
   }, 60000);
 
+  it('names the failing chunk when parsing an interop export fails', async () => {
+    const fetcher: EsmFallbackFetcher = async (url) =>
+      url.endsWith('/bad.mjs') ? 'export { invalid as __esModule;' : 'export * from "./bad.mjs";';
+    await expect(fetchEsmFallbackGraph('https://esm.sh/p@1.0.0', fetcher, transpile)).rejects.toThrow(
+      /esm\.sh chunk https:\/\/esm\.sh\/bad\.mjs could not be parsed: .+/,
+    );
+  });
+
   it('refuses a module that imports from another origin', async () => {
     const fetcher: EsmFallbackFetcher = async () => 'export * from "//evil.example/x.mjs";';
     await expect(fetchEsmFallbackGraph('https://esm.sh/p@1.0.0', fetcher, transpile)).rejects.toThrow(
