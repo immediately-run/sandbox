@@ -80,6 +80,9 @@ export interface SeedResult {
    *  result and the bundler logged it. Absent/invalid indexes are NOT here (a repo
    *  with no artifacts is the ordinary case, not a mismatch). */
   stampMismatches?: { root: string; mismatch: ToolchainStampMismatch }[];
+  /** Roots whose artifacts were all skipped because the manifest is there but could not be
+   *  read or parsed (IR-261). Their modules live-transpile. */
+  unreadableManifests?: string[];
   /** Library-root entries not seeded because the zip carries no `library` variant at
    *  all (every zip built before the CLI's opt-in flag existed) — counted for every
    *  non-`/app` entry whose index entry carries no `library` block, any extension
@@ -109,6 +112,13 @@ export interface SpotVerifyResult {
 }
 
 /**
+ * Why a root's whole sidecar is refused: the validator's verdict on its shape, or no manifest
+ * to check its rows against (IR-261). Without one every row would be dropped, and an empty
+ * result would pass for a repo that has no frontmatter.
+ */
+type MdxMetadataUnusable = MdxMetadataRejection | 'manifest-missing' | 'manifest-unreadable';
+
+/**
  * A sidecar entry the shared validator dropped, tagged with the root whose sidecar
  * carried it. The raw key is repo-relative, so once more than one root can seed
  * (a content mount alongside `/app`) the key alone no longer names a file.
@@ -130,8 +140,8 @@ export interface MdxMetadataAdditive {
   entries: Map<string, Record<string, any>>;
   /** Malformed ENTRIES the validator dropped from otherwise-usable sidecars. */
   droppedEntries: MdxMetadataDrop[];
-  /** Non-app roots whose sidecar existed but could not be interpreted. */
-  unusableRoots: { root: string; reason: MdxMetadataRejection }[];
+  /** Non-app roots whose sidecar existed but could not be interpreted or checked. */
+  unusableRoots: { root: string; reason: MdxMetadataUnusable }[];
   /** Non-app roots whose sidecar was, or may have been, written by another toolchain
    *  (R3-1354): not {@link unusableRoots}, but its rows may differ from what this parser returns. */
   staleRoots: { root: string; mismatch: StaleToolchain }[];
@@ -154,7 +164,7 @@ export interface MdxMetadataSeedResult extends MdxMetadataAdditive {
   securityReject?: 'writable-layer-mdx-metadata';
   /**
    * Set when the sidecar EXISTS but this reader cannot interpret it — the shared
-   * validator's file-level verdict (R3-275c).
+   * validator's file-level verdict (R3-275c) — or has no manifest to check it against.
    *
    * `present` alone cannot carry this: it answers "was there a file?", and the caller
    * needs "can I use it?". Collapsing the two is what made a corrupt sidecar seed an
@@ -162,7 +172,7 @@ export interface MdxMetadataSeedResult extends MdxMetadataAdditive {
    * it is damaged instead of a slower one. The caller must live-scan on this, exactly
    * as it does on `securityReject`.
    */
-  unusable?: MdxMetadataRejection;
+  unusable?: MdxMetadataUnusable;
   /** Set when the app root's artifact index carries another toolchain's stamp, or cannot be
    *  read (R3-1354). Its sidecar may come from another parser, so the caller must live-scan. */
   staleToolchain?: StaleToolchain;
@@ -181,7 +191,7 @@ interface MdxMetadataRootResult {
   entries: Map<string, Record<string, any>>;
   present: boolean;
   securityReject?: 'writable-layer-mdx-metadata';
-  unusable?: MdxMetadataRejection;
+  unusable?: MdxMetadataUnusable;
   staleToolchain?: StaleToolchain;
   droppedEntries: MdxMetadataDrop[];
 }
@@ -310,6 +320,7 @@ export class ArtifactStore {
     let seeded = 0;
     let securityReject: SeedResult['securityReject'];
     let stampMismatches: SeedResult['stampMismatches'];
+    const unreadableManifests: string[] = [];
     let libraryVariantMissing = 0;
     let libraryVariantRejected = 0;
     for (const root of this.roots) {
@@ -323,11 +334,13 @@ export class ArtifactStore {
       // actually fire (see `addRoot` on why the gate is app-scoped), so first wins.
       securityReject ??= result.securityReject;
       if (result.stampMismatches) stampMismatches = [...(stampMismatches ?? []), ...result.stampMismatches];
+      unreadableManifests.push(...(result.unreadableManifests ?? []));
     }
     return {
       seeded,
       ...(securityReject ? { securityReject } : {}),
       ...(stampMismatches ? { stampMismatches } : {}),
+      ...(unreadableManifests.length ? { unreadableManifests } : {}),
       ...(libraryVariantMissing ? { libraryVariantMissing } : {}),
       ...(libraryVariantRejected ? { libraryVariantRejected } : {}),
     };
@@ -396,6 +409,8 @@ export class ArtifactStore {
     }
 
     const manifestShas = await this.readManifestShas(root);
+    if (manifestShas === 'absent') return { seeded: 0 };
+    if (manifestShas === 'unreadable') return { seeded: 0, unreadableManifests: [root] };
     // The dirty set is the app's COW bookkeeping, in repo-relative keys. A library mount is
     // not app-editable, so nothing in it can be dirty — and passing the app's set would
     // silently skip a library file that happens to share a repo-relative path with a file
@@ -591,12 +606,17 @@ export class ArtifactStore {
     void this.runSequenced(transpiledPath, () => this.fs.deleteFile(transpiledPath)).catch(() => undefined);
   }
 
-  /** The `path → blob sha` map from ONE root's manifest sidecar. Absent (a REST-fetched
-   *  library, or a repo loaded without its cache zip) → an empty map, which makes every
-   *  artifact entry `not-in-manifest` and seeds nothing. */
-  private async readManifestShas(root: string): Promise<Map<string, string>> {
+  /** The `path → blob sha` map from ONE root's manifest sidecar, or why there is none:
+   *  `'absent'` for a REST-fetched library or a repo loaded without its cache zip,
+   *  `'unreadable'` when the file is there but one read of it failed or it is malformed. */
+  private async readManifestShas(root: string): Promise<Map<string, string> | 'absent' | 'unreadable'> {
+    let raw: string;
     try {
-      const raw = await this.fs.readFileAsync(`${root}${MANIFEST_SIDECAR_PATH}`);
+      raw = await this.fs.readFileAsync(`${root}${MANIFEST_SIDECAR_PATH}`);
+    } catch (err) {
+      return isNotFoundError(err) ? 'absent' : 'unreadable';
+    }
+    try {
       const sidecar = JSON.parse(raw) as {
         entries?: Array<{ path: string; sha: string }>;
         commitSha?: string;
@@ -605,9 +625,9 @@ export class ArtifactStore {
       // attributes the mark to the mount it owns, which is the app repo — a library's
       // commit must not overwrite it.
       if (root === APP_ROOT && typeof sidecar.commitSha === 'string') this.commitSha = sidecar.commitSha;
-      return manifestShaMap(sidecar.entries ?? []);
+      return Array.isArray(sidecar.entries) ? manifestShaMap(sidecar.entries) : 'unreadable';
     } catch {
-      return new Map();
+      return 'unreadable';
     }
   }
 
@@ -784,6 +804,11 @@ export class ArtifactStore {
     // layer, none of which the package can see. The validator answers "is this the
     // format?"; this answers "may I trust this entry?".
     const manifestShas = await this.readManifestShas(root);
+    if (typeof manifestShas === 'string') {
+      // Nothing to check the rows against, so none is used and the caller scans (IR-261).
+      const unusable = manifestShas === 'absent' ? 'manifest-missing' : 'manifest-unreadable';
+      return { entries: new Map(), present: true, unusable, droppedEntries: [] };
+    }
     // The dirty set is the app's COW bookkeeping, in repo-relative keys — a mount is not
     // app-editable, and passing the app's set would silently skip a mount file that
     // happens to share a repo-relative path with one the user edited in their own repo.

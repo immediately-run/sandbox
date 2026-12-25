@@ -1871,10 +1871,11 @@ export class Bundler {
       // fall through to the live walk
     } else if (seed.unusable) {
       // R3-275c: the sidecar exists but this reader cannot interpret it (unknown
-      // `schemaVersion`, unparseable JSON, a non-object `files`). It is a CACHE over
-      // the live walk, so a damaged one must cost the repo its speed, never its
-      // frontmatter — the old code seeded an empty store and returned, leaving every
-      // clean `.mdx` with no metadata and nothing anywhere saying why.
+      // `schemaVersion`, unparseable JSON, a non-object `files`) or has no readable manifest
+      // to check its rows against (IR-261). It is a CACHE over the live walk, so a damaged
+      // one must cost the repo its speed, never its frontmatter — the old code seeded an
+      // empty store and returned, leaving every clean `.mdx` with no metadata and nothing
+      // anywhere saying why.
       //
       // Deliberately NOT `artifact-distrust`, unlike the writable-layer path above:
       // that message tells the parent to persist a distrust mark for this (repo,
@@ -2264,6 +2265,12 @@ export class Bundler {
       for (const { root, mismatch } of seedResult.stampMismatches ?? []) {
         // eslint-disable-next-line no-console
         console.info(formatStampMismatch(root, mismatch));
+      }
+      // IR-261: an unreadable manifest skips a root's whole payload too, for no reason the
+      // count line shows.
+      for (const root of seedResult.unreadableManifests ?? []) {
+        // eslint-disable-next-line no-console
+        console.info(`[ir-artifacts] ${root}: its manifest cannot be read, so its modules are live-transpiled`);
       }
       // R3-1343: library-root entries skipped for want of a `library` variant in the
       // zip (every zip built before the opt-in flag existed). Those modules
