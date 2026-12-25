@@ -761,17 +761,18 @@ export class Bundler {
       // never has to resolve them (immune to npm→CDN replication lag). Their own
       // transitive deps are added by the preset augmentation below regardless.
       const registryResolved = this.registryResolvedNames();
+      const declared = dependencies;
       if (registryResolved.size) {
         dependencies = Object.fromEntries(Object.entries(dependencies).filter(([name]) => !registryResolved.has(name)));
       }
       // R3-293: a mounted git library brings its OWN dependencies. npm would have installed
       // them beside it; the mount path has no such step, so without this the first import
       // that reaches into the library dies on a package the APP never had a reason to
-      // declare. Added AFTER the strip (so a library cannot re-introduce a name that
-      // resolves from a mount or the self-host) and BEFORE the preset augmentation (so they
-      // get the same react/core-js treatment every other dependency does). App-wins on a
+      // declare. Compared with the map from BEFORE the strip (so a library cannot re-introduce
+      // a name that resolves from a mount: IR-299) and added BEFORE the preset augmentation (so
+      // they get the same react/core-js treatment every other dependency does). App-wins on a
       // clash — see `libraryContributedDependencies`.
-      const contributed = this.libraryContributedDependencies(dependencies, implicitPeerNames);
+      const contributed = this.libraryContributedDependencies(declared, implicitPeerNames);
       if (Object.keys(contributed).length) {
         dependencies = { ...contributed, ...dependencies };
       }

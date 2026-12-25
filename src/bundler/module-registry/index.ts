@@ -242,7 +242,17 @@ export class ModuleRegistry {
       deps = filterBuildDeps(deps);
     }
 
-    const sortedDeps = sortObj(deps);
+    // IR-299: a refused name is not asked for at all. Left in, it would look like a package the
+    // CDN dropped, and the esm.sh fallback or the deferred-failure stub would register it.
+    const sortedDeps = sortObj(
+      Object.fromEntries(
+        Object.entries(deps).filter(([name]) => {
+          if (mayRegister(name)) return true;
+          if (!Object.hasOwn(SELF_HOST_BASES, name)) logger.warn(`Ignoring "${name}": not a package name`);
+          return false;
+        }),
+      ),
+    );
     this.requestedDeps = sortedDeps;
 
     // A sidecar lockset (PRETRANSPILED_ARTIFACTS_SPEC §5.4) replaces the
@@ -268,17 +278,7 @@ export class ModuleRegistry {
           // into the boot. Live resolution re-pins and retries instead.
           if (findUnrequestedPrereleases(sortedDeps, lockset.resolved).length === 0) {
             logger.debug('Using sidecar lockset, skipping dep_tree resolution', lockset.resolved);
-            // R3-844: git-form names resolve from the MOUNT, never the lockset
-            // (the runtime stripped them from its own input; a resolved entry
-            // under one — the CLI's gap-filler can produce one — would have
-            // preloadModules fetch a package the mount already provides). A git
-            // name the preset's AUGMENTATION re-introduced into the runtime's
-            // input (an app git-pinning core-js, say) is KEPT: the runtime still
-            // requests it, and dropping it would fail the completeness assert
-            // below on a package.json that boots fine live.
-            this.manifest = echo?.gitNames.size
-              ? lockset.resolved.filter((r) => !(echo.gitNames.has(r.n) && !(r.n in sortedDeps)))
-              : lockset.resolved;
+            this.manifest = lockset.resolved;
             resolvedFromLockset = true;
           } else {
             logger.warn('Sidecar lockset carries a prerelease no requested range asked for; resolving live');
@@ -307,6 +307,13 @@ export class ModuleRegistry {
     }
 
     this.manifest = this.manifest.filter(({ n }) => {
+      // R3-844, IR-299: git-form names resolve from the MOUNT, whatever answered. An entry for
+      // one (the CLI's gap-filler can produce it, and so can an npm package that depends on the
+      // library's published version) would be registered over the library's own files. A git
+      // name the preset's AUGMENTATION re-introduced into the runtime's input (an app
+      // git-pinning core-js, say) is KEPT: the runtime still requests it, and dropping it
+      // would fail the completeness assert below on a package.json that boots fine live.
+      if (echo?.gitNames.has(n) && !Object.hasOwn(sortedDeps, n)) return false;
       if (mayRegister(n)) return true;
       // A package that depends on the SDK brings an entry for it, which is nothing to report.
       if (!Object.hasOwn(SELF_HOST_BASES, n)) logger.warn(`Ignoring the resolved entry "${n}": not a package name`);
