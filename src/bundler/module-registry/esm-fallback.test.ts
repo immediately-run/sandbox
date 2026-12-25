@@ -305,6 +305,31 @@ describe('fetchEsmFallbackGraph — the recorded esm.sh graphs', () => {
     }
   };
 
+  it('compiles the platform-constants graph that stopped both Spaces panels on a CDN miss', async () => {
+    const g = recorded('platform-constants@0.24.0.json.gz');
+    const files = await fetchEsmFallbackGraph(g.entry, replay(g), transpile);
+    expect(files).toHaveLength(2);
+    assertClosed(files);
+    expect(files[1].code).toContain('exports.MAX_SPACE_NAME_LENGTH');
+  });
+
+  it('keeps other aliases, the default, literal text and side effects when dropping the interop export', async () => {
+    const source = [
+      'const flag = "export { flag as __esModule }";',
+      'export { flag as default, flag as __esModule, flag as value };',
+    ].join('\n');
+    const [file] = await fetchEsmFallbackGraph('https://esm.sh/p', async () => source, transpile);
+    expect(file.code).toContain('exports.default');
+    expect(file.code).toContain('exports.value');
+    expect(file.code).toContain('export { flag as __esModule }');
+    const [only] = await fetchEsmFallbackGraph(
+      'https://esm.sh/p',
+      async () => 'export { flag as "__esModule" } from "side-effect";',
+      transpile,
+    );
+    expect(only.deps).toContain('side-effect');
+  });
+
   it('lucide-react@1.95.0 (stub with chunk preloads + root + 3 chunks) becomes closed files', async () => {
     const g = recorded('lucide-react@1.95.0.json.gz');
     const files = await fetchEsmFallbackGraph(g.entry, replay(g), transpile);
@@ -332,6 +357,14 @@ describe('fetchEsmFallbackGraph — the recorded esm.sh graphs', () => {
       `esm.sh chunk ${missing} could not be fetched: HTTP 404`,
     );
   }, 60000);
+
+  it('names the failing chunk when parsing an interop export fails', async () => {
+    const fetcher: EsmFallbackFetcher = async (url) =>
+      url.endsWith('/bad.mjs') ? 'export { invalid as __esModule;' : 'export * from "./bad.mjs";';
+    await expect(fetchEsmFallbackGraph('https://esm.sh/p@1.0.0', fetcher, transpile)).rejects.toThrow(
+      /esm\.sh chunk https:\/\/esm\.sh\/bad\.mjs could not be parsed: .+/,
+    );
+  });
 
   it('refuses a module that imports from another origin', async () => {
     const fetcher: EsmFallbackFetcher = async () => 'export * from "//evil.example/x.mjs";';
