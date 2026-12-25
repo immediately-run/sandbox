@@ -1,3 +1,4 @@
+import { packages } from '@babel/standalone';
 import { concreteVersion } from '@immediately-run/transpiler';
 
 import { ESM_ORIGIN, unpkgFileUrl } from '../moduleOrigins';
@@ -115,6 +116,25 @@ function relativeSpecifier(from: string, to: string): string {
   return up === 0 ? `./${rest}` : `${'../'.repeat(up)}${rest}`;
 }
 
+// esm.sh can expose a CommonJS package's interop marker as a named export.
+// Babel creates that marker itself and rejects the duplicate. Only remove the
+// export specifier: its local binding, other aliases and module side effects stay.
+function withoutInteropExport(source: string): string {
+  if (!source.includes('__esModule')) return source;
+  const ast = packages.parser.parse(source, { sourceType: 'module' });
+  let changed = false;
+  for (const statement of ast.program.body) {
+    if (statement.type !== 'ExportNamedDeclaration') continue;
+    const kept = statement.specifiers.filter(
+      ({ exported }) => ('name' in exported ? exported.name : exported.value) !== '__esModule',
+    );
+    if (kept.length === statement.specifiers.length) continue;
+    statement.specifiers = kept;
+    changed = true;
+  }
+  return changed ? packages.generator.default(ast, { compact: true }, source).code : source;
+}
+
 /**
  * Fetch and transpile a package's esm.sh module graph from its entry URL. The
  * entry becomes `index.js`; every esm.sh-internal module it reaches becomes a file
@@ -153,7 +173,7 @@ export async function fetchEsmFallbackGraph(
     if (bytes > ESM_FALLBACK_MAX_BYTES) {
       throw new Error(`esm.sh module graph exceeds ${ESM_FALLBACK_MAX_BYTES} bytes (at ${url})`);
     }
-    const transformed = await transform(path, source);
+    const transformed = await transform(path, withoutInteropExport(source));
     let code = transformed.code;
     const deps: string[] = [];
     for (const spec of transformed.deps) {
