@@ -1,3 +1,5 @@
+import { concreteVersion } from '@immediately-run/transpiler';
+
 import { ESM_ORIGIN, unpkgFileUrl } from '../moduleOrigins';
 import { ICDNModule } from './module-cdn';
 import { retryFetch } from '../../utils/fetch';
@@ -54,6 +56,15 @@ export const nativeEsmFallbackFetcher: EsmFallbackFetcher = async (url) => {
 export function esmFallbackEntryUrl(name: string, range: string, externals: readonly string[]): string {
   const ext = externals.length ? `external=${[...externals].sort().join(',')}&` : '';
   return `${ESM_ORIGIN}/${name}@${range}?${ext}target=es2022`;
+}
+
+/** The exact version esm.sh serves for a range: its `package.json` redirects to that version's. */
+export async function resolveEsmVersion(name: string, range: string, fetcher: EsmFallbackFetcher): Promise<string> {
+  const { version } = JSON.parse(await fetcher(`${ESM_ORIGIN}/${name}@${range}/package.json`)) as { version?: unknown };
+  if (typeof version !== 'string' || concreteVersion(version) !== version) {
+    throw new Error(`esm.sh gives no exact version for ${name}@${range}`);
+  }
+  return version;
 }
 
 /** A specifier that points back into esm.sh (an internal chunk), vs a bare
@@ -294,7 +305,10 @@ export type EsmFallbackSubpathLoader = (name: string, range: string, subpath: st
 // dropped so the next materialization re-probes.
 const exactVersions = new Map<string, Promise<{ version: string; packageJSON: string }>>();
 
-async function resolveExactPackage(name: string, range: string): Promise<{ version: string; packageJSON: string }> {
+export async function resolveExactPackage(
+  name: string,
+  range: string,
+): Promise<{ version: string; packageJSON: string }> {
   const key = `${name}@${range}`;
   let promise = exactVersions.get(key);
   if (!promise) {
@@ -309,6 +323,8 @@ async function resolveExactPackage(name: string, range: string): Promise<{ versi
       const pkg = JSON.parse(packageJSON) as { version?: string };
       if (typeof pkg.version !== 'string' || !pkg.version)
         throw new Error(`unpkg package.json for ${name}@${range} carries no version`);
+      if (concreteVersion(pkg.version) !== pkg.version)
+        throw new Error(`unpkg package.json for ${name}@${range} carries a non-exact version`);
       return { version: pkg.version, packageJSON };
     })();
     exactVersions.set(key, promise);

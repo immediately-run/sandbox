@@ -1,7 +1,9 @@
 import { readFileSync } from 'fs';
 import { join } from 'path';
 
-import { CDN_ROOT, ESM_ORIGIN, SELF_HOST_BASES, UNPKG_ROOT } from '../bundler/moduleOrigins';
+import { PLATFORM_PACKAGES } from '@immediately-run/transpiler';
+
+import { CDN_ROOT, ESM_ORIGIN, npmTarballUrl, SELF_HOST_BASES, UNPKG_ROOT } from '../bundler/moduleOrigins';
 import { M3_CONNECT_SOURCES, M3_CSP_DIRECTIVES, M3_PERMISSIONS_POLICY, buildM3Csp } from './m3Csp';
 
 const SRC = join(__dirname, '..');
@@ -109,6 +111,13 @@ describe('M3 per-frame CSP (UI_AS_APPS §G1a / R3-234)', () => {
 
     it('covers the unpkg registry reads', () => {
       expect(covers(`${UNPKG_ROOT}react@19.1.0/index.js`)).toBe(true);
+    });
+
+    it('covers the tarball of every platform package that loads whole, and no other npm path', () => {
+      for (const [name, entry] of Object.entries(PLATFORM_PACKAGES)) {
+        if (!('bootFiles' in entry)) expect(covers(npmTarballUrl(name, entry.version))).toBe(true);
+      }
+      expect(covers('https://registry.npmjs.org/some-package')).toBe(false);
     });
 
     it('covers the esm.sh fallback', () => {

@@ -15,7 +15,7 @@ import type { IDisposable } from '../utils/Disposable';
 import { APP_ROOT, MANIFEST_SIDECAR_PATH, underAppRoot } from '../fsLayout';
 import { browserExcludedPackages, isTransformable, rootRuntimeDependencies } from '@immediately-run/transpiler';
 import { ArtifactStore, type MdxMetadataAdditive, type SeedResult } from './artifacts/artifactStore';
-import { formatStampMismatch } from './artifacts/artifactIndex';
+import { describeStampMismatch, formatStampMismatch } from './artifacts/artifactIndex';
 import { SELFHOST_INDEX_PATH } from '@immediately-run/platform-constants';
 import { parseSelfHostIndex, selfHostEntry, type SelfHostIndex } from './artifacts/selfHostIndex';
 import { getEmbeddedToolchain } from './artifacts/embeddedToolchain';
@@ -57,7 +57,7 @@ import { Preset } from './presets/Preset';
 import { getPreset } from './presets/registry';
 import { emitPerfMarker } from './perfMarkers';
 import { SELF_HOST_BASES } from './moduleOrigins';
-import { sdkPeerDependencies } from './selfHostPeers';
+import { alignReactPeers, sdkPeerDependencies } from './selfHostPeers';
 import { retryFetch, registerImmutableUrlPrefix } from '../utils/fetch';
 import { basename, dirname } from '../utils/path';
 import type { FrontmatterParseResult } from '@immediately-run/transpiler';
@@ -122,6 +122,12 @@ function reportSeedDiagnostics(seed: MdxMetadataAdditive): void {
   // so it is named here rather than folded into the app root's own verdict.
   for (const { root, reason } of seed.unusableRoots) {
     logger.warn(`MDX metadata sidecar unusable (${reason}) for root ${root} — its entries are not seeded.`);
+  }
+  for (const { root, mismatch } of seed.staleRoots) {
+    logger.warn(
+      `MDX metadata sidecar cannot be tied to this toolchain (${describeStampMismatch(mismatch)}) for root ${root} ` +
+        '— its entries are not seeded.',
+    );
   }
   // Two roots claiming one key means one NESTS inside the other. The OWNING root — the
   // innermost, the same one `consult` serves the bytes from — keeps it whatever order they
@@ -730,7 +736,7 @@ export class Bundler {
       browserExcluded.size
         ? Object.fromEntries(Object.entries(deps).filter(([name]) => !browserExcluded.has(name)))
         : deps;
-    let dependencies = withoutExcluded({ ...sdkPeers, ...rootDependencies });
+    let dependencies = withoutExcluded({ ...alignReactPeers(sdkPeers, rootDependencies), ...rootDependencies });
     if (Object.keys(dependencies).length > 0) {
       // R3-844: the lockset echo the CLI writes mirrors the PRE-strip input —
       // `computeInputDepMap` over the root runtime deps, git-form entries
@@ -1659,6 +1665,7 @@ export class Bundler {
    *  before the initial compile. Undefined → verification skipped (not wired). */
   setSdkIntegrity(integrity: SdkIntegrity | undefined): void {
     this.sdkIntegrity = integrity;
+    this.moduleRegistry.setHostHashes(integrity);
   }
 
   /** The §5.2 dirty set, set from IInitConfig before the initial compile.
@@ -1865,10 +1872,11 @@ export class Bundler {
       // fall through to the live walk
     } else if (seed.unusable) {
       // R3-275c: the sidecar exists but this reader cannot interpret it (unknown
-      // `schemaVersion`, unparseable JSON, a non-object `files`). It is a CACHE over
-      // the live walk, so a damaged one must cost the repo its speed, never its
-      // frontmatter — the old code seeded an empty store and returned, leaving every
-      // clean `.mdx` with no metadata and nothing anywhere saying why.
+      // `schemaVersion`, unparseable JSON, a non-object `files`) or has no readable manifest
+      // to check its rows against (IR-261). It is a CACHE over the live walk, so a damaged
+      // one must cost the repo its speed, never its frontmatter — the old code seeded an
+      // empty store and returned, leaving every clean `.mdx` with no metadata and nothing
+      // anywhere saying why.
       //
       // Deliberately NOT `artifact-distrust`, unlike the writable-layer path above:
       // that message tells the parent to persist a distrust mark for this (repo,
@@ -1876,6 +1884,14 @@ export class Bundler {
       // commit clears it. A malformed sidecar is a build-output defect, not evidence of
       // tampering, and there is no reason to take the transpiled artifacts down with it.
       logger.warn(`MDX metadata sidecar unusable (${seed.unusable}) — live-scanning frontmatter instead.`);
+      // fall through to the live walk
+    } else if (seed.staleToolchain) {
+      // R3-1354: an old CLI's sidecar can hold rows this parser would not write. Like an
+      // unusable one, it is a cache to skip and no sign of tampering.
+      logger.warn(
+        `MDX metadata sidecar cannot be tied to this toolchain (${describeStampMismatch(seed.staleToolchain)}) ` +
+          '— live-scanning frontmatter instead.',
+      );
       // fall through to the live walk
     } else if (seed.present) {
       // Modified sources re-scan live (cache==live under edits); the rest is covered.
@@ -2251,6 +2267,12 @@ export class Bundler {
         // eslint-disable-next-line no-console
         console.info(formatStampMismatch(root, mismatch));
       }
+      // IR-261: an unreadable manifest skips a root's whole payload too, for no reason the
+      // count line shows.
+      for (const root of seedResult.unreadableManifests ?? []) {
+        // eslint-disable-next-line no-console
+        console.info(`[ir-artifacts] ${root}: its manifest cannot be read, so its modules are live-transpiled`);
+      }
       // R3-1343: library-root entries skipped for want of a `library` variant in the
       // zip (every zip built before the opt-in flag existed). Those modules
       // live-transpile — a cache miss, not a failure — but without this line
@@ -2279,8 +2301,14 @@ export class Bundler {
     logger.debug('Resolved entrypoint:', resolvedEntryPoint);
 
     // Transform entrypoint and deps
-    const entryModule = await this.transformModule(resolvedEntryPoint);
-    await this.moduleFinishedPromise(resolvedEntryPoint);
+    let entryModule: Module;
+    try {
+      entryModule = await this.transformModule(resolvedEntryPoint);
+      await this.moduleFinishedPromise(resolvedEntryPoint);
+    } finally {
+      // A refused file reads as absent, so name the refusal, not the import that missed it.
+      this.moduleRegistry.assertIntegrity();
+    }
     logger.debug('Bundling finished, manifest:');
     logger.debug(this.modules);
 
@@ -2348,6 +2376,9 @@ export class Bundler {
     // ir.transpile (R3-46): the babel transform pass is complete and the compiled
     // module graph has been forwarded. moduleCount is the size of that graph.
     emitPerfMarker(this.messageBus, 'ir.transpile', { moduleCount: this.modules.size });
+
+    // Side-effect imports and the runtimes load after the entry's own check.
+    this.moduleRegistry.assertIntegrity();
 
     return () => {
       // Evaluate

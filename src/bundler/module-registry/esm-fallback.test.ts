@@ -458,6 +458,14 @@ describe('nativeEsmFallbackSubpathLoader — version pin + raw file fetch', () =
     );
   });
 
+  it('a package.json that answers a range with a range fails, and no file is asked for', async () => {
+    mockedRetryFetch.mockImplementation(async () => jsonResponse(JSON.stringify({ version: '^4.0.0' })));
+    await expect(nativeEsmFallbackSubpathLoader('rangeversion-fixture', '^4', 'a.js')).rejects.toThrow(
+      /rangeversion-fixture@\^4.*carries a non-exact version/,
+    );
+    expect(mockedRetryFetch).toHaveBeenCalledTimes(1);
+  });
+
   it('a non-ok file response (the parent-forwarded bridge path) surfaces as an HTTP error', async () => {
     mockedRetryFetch.mockImplementation(async (input: RequestInfo) =>
       String(input).endsWith('/package.json')

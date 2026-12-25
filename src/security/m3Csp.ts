@@ -95,6 +95,8 @@ export const M3_CONNECT_SOURCES: readonly string[] = [
   'https://sandpack-cdn-staging.blazingly.io/package/',
   // Registry file reads (`FileSystem/RegistryFS.ts`) — same bridge, same fallback.
   'https://unpkg.com/',
+  // The npm tarball of `core-js`, which loads whole (`module-registry/pinnedPackage.ts`).
+  'https://registry.npmjs.org/core-js/-/',
   // The esm.sh fallback for packages the primary CDN cannot resolve
   // (`module-registry/esm-fallback.ts`). Always a direct fetch.
   'https://esm.sh/',

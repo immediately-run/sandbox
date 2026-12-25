@@ -11,7 +11,12 @@ import { ModuleRegistry } from '.';
 import { Bundler } from '../bundler';
 import { depMapsEqual, locksetClosureValid, locksetEchoContextFor, validateLockset } from './lockset';
 import { CDN_VERSION, fetchManifest } from './module-cdn';
-import { computeInputDepMap, PLATFORM_CORE_JS_VERSION, rootRuntimeDependencies } from '@immediately-run/transpiler';
+import {
+  computeInputDepMap,
+  PLATFORM_CORE_JS_VERSION,
+  PLATFORM_PACKAGES,
+  rootRuntimeDependencies,
+} from '@immediately-run/transpiler';
 
 jest.mock('./module-cdn', () => ({
   ...jest.requireActual('./module-cdn'),
@@ -27,8 +32,8 @@ const mockedFetchManifest = fetchManifest as jest.MockedFunction<typeof fetchMan
 const RESOLVED = [
   { n: 'core-js', v: PLATFORM_CORE_JS_VERSION, d: 0 },
   { n: 'react', v: '18.3.1', d: 0 },
-  { n: 'react-error-boundary', v: '6.1.0', d: 0 },
-  { n: 'react-refresh', v: '0.11.0', d: 0 },
+  { n: 'react-error-boundary', v: PLATFORM_PACKAGES['react-error-boundary'].version, d: 0 },
+  { n: 'react-refresh', v: PLATFORM_PACKAGES['react-refresh'].version, d: 0 },
   { n: 'scheduler', v: '0.23.0', d: 1 },
 ];
 
@@ -37,8 +42,8 @@ const RESOLVED = [
 const DEPS = {
   'core-js': PLATFORM_CORE_JS_VERSION,
   react: '^18.2.0',
-  'react-error-boundary': '^6.1.0',
-  'react-refresh': '^0.11.0',
+  'react-error-boundary': PLATFORM_PACKAGES['react-error-boundary'].version,
+  'react-refresh': PLATFORM_PACKAGES['react-refresh'].version,
 };
 
 const lockset = (overrides: Record<string, unknown> = {}) => ({
