@@ -125,12 +125,18 @@ describe('ModuleRegistry.fetchManifest with a lockset', () => {
   it.each(['the lockset', 'the live answer'])(
     'IR-150: drops an entry that is not a package name from %s',
     async (source) => {
-      const hostile = ['react/cjs', '@babel/runtime/helpers', 'react/', '../react', ''].map((n) => ({
-        n,
-        v: '1.0.0',
-        d: 1,
-      }));
-      const resolved = [...RESOLVED, { n: '@babel/runtime', v: '7.0.0', d: 1 }];
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      const names = [
+        ...['react/cjs', '@babel/runtime/helpers', 'react/', '../react', '', '..', '@babel/..'],
+        ...['node_modules', '@immediately-run/node_modules', '__csb_runtimes', '_x', '.x'],
+      ];
+      const hostile = [...names, '@immediately-run/sdk'].map((n) => ({ n, v: '1.0.0', d: 1 }));
+      const resolved = [
+        ...RESOLVED,
+        ...['@babel/runtime', '@immediately-run/mdx-plugins', 'JSONStream', 'lodash._root', '@node_modules/x'].map(
+          (n) => ({ n, v: '7.0.0', d: 1 }),
+        ),
+      ];
       const r = registry();
       if (source === 'the lockset') {
         await r.fetchManifest({ ...DEPS }, true, lockset({ resolved: [...hostile, ...resolved] }));
@@ -140,6 +146,9 @@ describe('ModuleRegistry.fetchManifest with a lockset', () => {
         await r.fetchManifest({ ...DEPS });
       }
       expect(r.manifest).toEqual(resolved);
+      // Not for the SDK: a package that depends on it brings that entry.
+      expect(warn.mock.calls.map(([message]) => /entry "(.*)"/.exec(message)?.[1])).toEqual(names);
+      warn.mockRestore();
     },
   );
 

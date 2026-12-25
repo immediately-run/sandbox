@@ -198,6 +198,10 @@ it('a named export miss hydrates its canonical target and keeps the synthesized 
         'app-selected': '^1',
         fs: '^1',
         '@immediately-run/sdk': '^1',
+        node_modules: '^1',
+        '@immediately-run/node_modules': '^1',
+        '__node-unsupported': '^1',
+        '.hidden': '^1',
       },
       exports: { '.': './different.js', './answer': { require: './dist/named.cjs' } },
     }),
@@ -257,6 +261,9 @@ it('loads declared dependencies on demand at their published range, sharing conc
   expect(await registry.ensureFallbackDeclaredDependency('fs', importer)).toBe(false);
   expect(await registry.ensureFallbackDeclaredDependency('@immediately-run/sdk', importer)).toBe(false);
   expect(await registry.ensureFallbackDeclaredDependency('core-js', importer)).toBe(false);
+  for (const name of ['node_modules', '@immediately-run/node_modules', '__node-unsupported', '.hidden']) {
+    expect(await registry.ensureFallbackDeclaredDependency(`${name}/react`, importer)).toBe(false);
+  }
   const original = h.bundler.parsedPackageJSON;
   h.bundler.parsedPackageJSON = {
     ...JSON.parse(await h.bundler.fs.readFileAsync(underAppRoot('/package.json'))),

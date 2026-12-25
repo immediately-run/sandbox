@@ -58,6 +58,19 @@ import { scanCjsModule } from '../transforms/raw-cjs/scan';
 // dependency => version range
 export type DepMap = { [depName: string]: string };
 
+/**
+ * Whether files from outside may be registered under this name. They land in
+ * `/node_modules/<name>/`, so it must be a package's own name, and none of these (IR-150):
+ * - a folder in a package (`react/cjs`), or one that lookups try first (`node_modules`);
+ * - a self-hosted package: its files are vendored, so the CDN has no part in them;
+ * - a name with a leading `_` or `.`. npm has none, and `__csb_runtimes` is the platform's.
+ */
+const mayRegister = (name: string): boolean =>
+  packageNameOf(name) === name &&
+  !Object.hasOwn(SELF_HOST_BASES, name) &&
+  !name.startsWith('_') &&
+  !name.split('/').some((segment) => segment === 'node_modules' || segment.startsWith('.'));
+
 // The resolution-completeness guard (`assertDependenciesResolved`) lives in
 // @immediately-run/transpiler alongside `computeInputDepMap`, the single source
 // of truth shared with the CLI cache-zip builder (PRETRANSPILED_ARTIFACTS_SPEC
@@ -293,11 +306,10 @@ export class ModuleRegistry {
       logger.debug('fetched manifest', this.manifest);
     }
 
-    // IR-150: an entry's files are registered under its name, so one named `react/cjs` would
-    // put unchecked code inside `react`. Whatever answered, only a package's own name is kept.
     this.manifest = this.manifest.filter(({ n }) => {
-      if (packageNameOf(n) === n) return true;
-      logger.warn(`Ignoring the resolved entry "${n}": it is not a package name`);
+      if (mayRegister(n)) return true;
+      // A package that depends on the SDK brings an entry for it, which is nothing to report.
+      if (!Object.hasOwn(SELF_HOST_BASES, n)) logger.warn(`Ignoring the resolved entry "${n}": not a package name`);
       return false;
     });
 
@@ -543,6 +555,7 @@ export class ModuleRegistry {
   // transpiled entry's bare specifiers so the fixpoint loop picks them up on
   // its next pass exactly like a CDN package's import list.
   private async rescueOneUndeclared(candidate: UndeclaredImport): Promise<boolean> {
+    if (!mayRegister(candidate.name)) return false;
     const platform = Object.entries(PLATFORM_PACKAGES).find(([name]) => name === candidate.name)?.[1];
     if (platform && (await this._fetchPinnedPackage(candidate.name, platform.version))) {
       this.manifest.push({ n: candidate.name, v: platform.version, d: 1 });
@@ -664,15 +677,7 @@ export class ModuleRegistry {
   async ensureFallbackDeclaredDependency(specifier: string, importer: string): Promise<boolean> {
     const parent = parseNodeModulePath(importer);
     const name = packageNameOf(specifier);
-    if (
-      !parent ||
-      !name ||
-      name.startsWith('.') ||
-      name.includes(':') ||
-      Object.hasOwn(SELF_HOST_BASES, name) ||
-      NODE_SHIMMED_BUILTIN_NAMES.includes(name) ||
-      name === '__node-unsupported'
-    )
+    if (!parent || !name || !mayRegister(name) || name.includes(':') || NODE_SHIMMED_BUILTIN_NAMES.includes(name))
       return false;
     const published = this.fallbackPublishedManifests.get(parent.pkg);
     if (!published) return false;
