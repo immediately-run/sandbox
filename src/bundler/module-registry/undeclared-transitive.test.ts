@@ -171,6 +171,27 @@ describe('ModuleRegistry dist-declared transitive rescue (R3-1203)', () => {
     warn.mockRestore();
   });
 
+  it('IR-150: does not fetch a name that is no package’s', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    mockedFetchManifest.mockResolvedValue([{ n: 'parent-pkg', v: '1.0.0', d: 0 }]);
+    mockedFetchModule.mockResolvedValue({
+      f: {},
+      m: ['node_modules/react', '@immediately-run/node_modules/react', '__csb_runtimes'],
+    });
+    const esm = jest.fn(async () => 'export const a = 1;');
+    const r = registry(esm);
+
+    await r.fetchManifest({ 'parent-pkg': '^1.0.0' });
+    await r.preloadModules();
+
+    expect(esm).not.toHaveBeenCalled();
+    expect([...r.modules.keys()]).toEqual(['parent-pkg']);
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('could not resolve: node_modules, @immediately-run/node_modules, __csb_runtimes'),
+    );
+    warn.mockRestore();
+  });
+
   it('the rescue budget bounds the boot: the limit is respected, the remainder named, the loop terminates', async () => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
     // One package whose metadata names BUDGET+1 unknowns.

@@ -145,7 +145,9 @@ export const depMapsEchoMatch = (runtimeDeps: DepMap, lockset: LocksetSection, e
  * Residual (documented): a package injected at depth > 0 (claiming to be a
  * transitive dep) cannot be refuted without adjacency in /dep_tree. It is inert
  * unless an `import` reaches it (an un-imported fetched module is never
- * evaluated); fully closing it needs a /dep_tree shape that carries edges. We do
+ * evaluated), because `ModuleRegistry.fetchManifest` drops an entry whose name
+ * would put its files where another package is looked up (IR-150). Fully
+ * closing it needs a /dep_tree shape that carries edges. We do
  * NOT require completeness (every declared dep present in `resolved`): a missing
  * dep is an app-breakage, not an injection, and /dep_tree's exact set is the
  * runtime's to reproduce — over-rejecting here would only force needless live
