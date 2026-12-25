@@ -107,6 +107,33 @@ describe('R3-1354 — the sidecar honours its root’s toolchain stamp', () => {
     expect(said()[0]).toContain('artifact index cannot be read');
   });
 
+  it('an index whose read fails in passing proves no stamp: its rows are not seeded', async () => {
+    h = await createBundlerHarness(ZIP);
+    const { fs } = h.bundler;
+    const readFile = fs.readFileAsync.bind(fs);
+    let failed = false;
+    jest.spyOn(fs, 'readFileAsync').mockImplementation((path) => {
+      if (failed || path !== `/app/${INDEX}`) return readFile(path);
+      failed = true;
+      return Promise.reject(new TypeError('Cannot perform Construct on a detached ArrayBuffer'));
+    });
+    await h.bundler.preloadMDXMetadata();
+
+    expect(failed).toBe(true);
+    expect(lastMetadataOf(h).get('/app/content/list.mdx')).toEqual(LIVE_LIST);
+    expect(said()).toHaveLength(1);
+    expect(said()[0]).toContain('artifact index cannot be read');
+  });
+
+  it('an index already known to be missing is as absent as on its first read', async () => {
+    h = await createBundlerHarness(withoutIndex(ZIP));
+    await expect(h.bundler.fs.readFileAsync(`/app/${INDEX}`)).rejects.toThrow();
+    await h.bundler.preloadMDXMetadata();
+
+    expect(lastMetadataOf(h).get('/app/content/post.mdx')).toEqual(SEEDED_POST);
+    expect(said()).toEqual([]);
+  });
+
   it('a mount with an unreadable index seeds nothing and is named', async () => {
     h = await createBundlerHarness(restamped(ZIP));
     unmount = await mountInMemoryFs(MOUNT, withIndex(restamped(ZIP), '{'));

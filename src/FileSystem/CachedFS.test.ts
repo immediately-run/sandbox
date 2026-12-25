@@ -74,7 +74,11 @@ describe('CachedFS (G0-2 — read memoization + change invalidation)', () => {
     const fs = new CachedFS(context);
 
     await expect(fs.readFileAsync('/missing.js')).rejects.toThrow('ENOENT');
-    await expect(fs.readFileAsync('/missing.js')).rejects.toThrow('not found'); // isFileCache=false short-circuit
+    // isFileCache=false short-circuit; the code is the one a first read reports
+    await expect(fs.readFileAsync('/missing.js')).rejects.toMatchObject({
+      message: expect.stringContaining('not found'),
+      code: 'ENOENT',
+    });
 
     expect(readFile).toHaveBeenCalledTimes(1);
   });
