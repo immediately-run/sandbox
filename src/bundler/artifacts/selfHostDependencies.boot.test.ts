@@ -1,12 +1,10 @@
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { transformFile } from '@immediately-run/transpiler';
 
 import { sha384Bytes } from '../../utils/sri';
 import { fetchManifest } from '../module-registry/module-cdn';
 import { createBundlerHarness, installEvalGlobals } from '../testHarness/bundlerHarness';
 import { pinnedFixture } from '../testHarness/pinnedFixture';
-import { recordedSdkZip, SELFHOST_INDEX_PATH } from '../testHarness/recordedSdkZip';
+import { recordedSdkPins, recordedSdkZip, SELFHOST_INDEX_PATH } from '../testHarness/recordedSdkZip';
 
 jest.mock('../module-registry/module-cdn', () => ({
   ...jest.requireActual('../module-registry/module-cdn'),
@@ -23,19 +21,24 @@ it('finishes the dependencies of an adopted SDK module before evaluation', async
   const sdk = index.modules[name];
   const bundlePath = `.immediately.run/${sdk.bundle}`;
   const bundle = JSON.parse(zip[bundlePath]);
-  const pins = JSON.parse(readFileSync(join(__dirname, 'fixtures/selfhost-sdk-0.93.0/host-pin.json'), 'utf8'));
+  const pins = recordedSdkPins();
   bundle.files['package.json'] = JSON.stringify({ name, version: sdk.version, main: 'version.js' });
   pins['package.json'] = await sha384Bytes(new TextEncoder().encode(bundle.files['package.json']));
-  const source = `import { version } from 'react';\nglobalThis.__sdkReact = version;\n${bundle.files['version.js']}`;
-  const result = await transformFile({ path: `${root}/version.js`, code: source });
-  if ('error' in result) throw result.error;
-  bundle.files['version.js'] = source;
-  pins['version.js'] = await sha384Bytes(new TextEncoder().encode(source));
-  const entry = sdk.files['version.js'];
-  entry.srcIntegrity = pins['version.js'];
-  entry.deps = result.deps;
+  const prepend = async (file: string, imports: string) => {
+    const code = `${imports}\n${bundle.files[file]}`;
+    const result = await transformFile({ path: `${root}/${file}`, code });
+    if ('error' in result) throw result.error;
+    bundle.files[file] = code;
+    pins[file] = await sha384Bytes(new TextEncoder().encode(code));
+    const entry = sdk.files[file];
+    entry.srcIntegrity = pins[file];
+    entry.deps = result.deps;
+    zip[`.immediately.run/${entry.out}`] = result.code;
+    return result.code;
+  };
+  const version = await prepend('version.js', "import { version } from 'react';\nglobalThis.__sdkReact = version;");
+  const routing = await prepend('RoutingSpec.js', "import 'react/extra.js';");
   delete sdk.files['chunk-VHAA22YE.js'];
-  zip[`.immediately.run/${entry.out}`] = result.code;
   zip[SELFHOST_INDEX_PATH] = JSON.stringify(index);
   zip[bundlePath] = JSON.stringify(bundle);
 
@@ -55,9 +58,14 @@ it('finishes the dependencies of an adopted SDK module before evaluation', async
       Object.entries(npm.hashes).map(([n, versions]) => ({ n, v: Object.keys(versions)[0], d: 0 })),
     );
     const evaluate = await h.bundler.compile();
-    expect(h.bundler.modules.get(`${root}/version.js`)?.compiled).toBe(result.code);
+    expect(h.bundler.modules.get(`${root}/version.js`)?.compiled).toBe(version);
     expect(h.bundler.modules.get(`${root}/chunk-VHAA22YE.js`)?.isCompiled).toBe(true);
     expect(h.bundler.modules.get('/node_modules/react/index.js')?.isCompiled).toBe(true);
+    // RoutingSpec is adopted too, but the app never imports it.
+    const unused = h.bundler.modules.get(`${root}/RoutingSpec.js`);
+    expect(unused?.compiled).toBe(routing);
+    expect(unused?.dependencies).toContain('/node_modules/react/extra.js');
+    expect(h.bundler.modules.has('/node_modules/react/extra.js')).toBe(false);
     evaluate();
     expect((globalThis as Record<string, unknown>).__sdkReact).toBe('npm bytes');
   } finally {
