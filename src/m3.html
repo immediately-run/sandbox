@@ -4,8 +4,9 @@
     <meta charset="UTF-8" />
     <!--
       The M3 (stranger-app) frame document — UI_AS_APPS_SPEC §G1a / TRUST_MODES_SPEC §6,
-      roadmap R3-234. Byte-identical to `index.html` apart from the CSP below, so that an
-      M3 app runs the SAME bundler as every other stance and only its egress differs.
+      roadmap R3-234. Byte-identical to `index.html` apart from the CSP and the WebRTC stub
+      below, so that an M3 app runs the SAME bundler as every other stance and only its
+      egress differs.
 
       The host points a frame at this document instead of `index.html` when it resolves
       the app's stance to M3; M0-M2 keep `index.html` and therefore no CSP at all.
@@ -22,6 +23,25 @@
     <meta http-equiv="X-UA-Compatible" content="IE=edge" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Sandpack Preview</title>
+    <!--
+      Tells an app why WebRTC does not work here. It has to run before any app code.
+      It is NOT the boundary: an app can move its frame to a `blob:` page, or embed a
+      `srcdoc` frame, and either has a fresh constructor. The `Connection-Allowlist`
+      header in `firebase.json` is what stops the packets there.
+    -->
+    <script data-m3-webrtc-stub>
+      ['RTCPeerConnection', 'webkitRTCPeerConnection'].forEach(function (name) {
+        Object.defineProperty(window, name, {
+          value: function () {
+            throw new Error(
+              'WebRTC is not available to this app. Peer rooms will provide it: see PEER_ROOMS_SPEC.',
+            );
+          },
+          writable: false,
+          configurable: false,
+        });
+      });
+    </script>
   </head>
   <body>
     <div id="root"></div>
