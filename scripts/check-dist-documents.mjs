@@ -34,14 +34,16 @@
  * 3. The two documents load the SAME bundler entry chunk — an M3 app must run the
  *    same bundler as every other stance, or "M3" quietly becomes a different
  *    product.
+ * 4. No other document that loads that chunk is deployed to the hardened site. An app
+ *    can move its frame there, and would run again without what only `m3.html` has.
  *
  * `node scripts/check-dist-documents.mjs [distDir]`, and `--self-test` proves it
  * fails on each of those faults (a check nobody has watched fail is a check
  * nobody knows works).
  */
-import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { readMetaCsp, strictPolicyFor } from './harden-m3-document.mjs';
@@ -75,7 +77,13 @@ function expectedPolicy() {
   return readMetaCsp(readFileSync(src, 'utf8'));
 }
 
-export function checkDistDocuments(distDir, expected) {
+/** The `ignore` list of the hardened Hosting site: what it does not deploy from `dist/`. */
+function notDeployedToHardenedSite() {
+  const { hosting } = JSON.parse(readFileSync(join(ROOT, 'firebase.json'), 'utf8'));
+  return hosting.find(({ site }) => site.endsWith('-m3')).ignore;
+}
+
+export function checkDistDocuments(distDir, expected, notDeployed) {
   const problems = [];
   const present = new Map();
 
@@ -120,6 +128,20 @@ export function checkDistDocuments(distDir, expected) {
       );
     }
   }
+
+  const bundler = m3 && entryScript(m3);
+  if (bundler) {
+    const others = readdirSync(distDir, { recursive: true }).filter(
+      (file) => file.endsWith('.html') && file !== 'm3.html' && !notDeployed.includes(file),
+    );
+    for (const file of others) {
+      if (!readFileSync(join(distDir, file), 'utf8').includes(basename(bundler))) continue;
+      problems.push(
+        `EXPOSED ${file} — it starts the bundler, and the hardened site would serve it without the WebRTC stub ` +
+          "and the strict script-src of m3.html. Add it to that site's `ignore` and `redirects` in firebase.json.",
+      );
+    }
+  }
   return problems;
 }
 
@@ -129,8 +151,14 @@ export function checkDistDocuments(distDir, expected) {
 function selfTest() {
   const dir = mkdtempSync(join(tmpdir(), 'dist-doc-selftest-'));
   const POLICY = "default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: data:; connect-src 'self'";
-  const INLINE = '<script type="importmap">{"imports":{}}</script><script data-stub>stub()</script>';
-  const STRICT = strictPolicyFor(POLICY, INLINE);
+  // The second script starts and ends with white space, which counts in a hash.
+  const INLINE = '<script type="importmap">{"imports":{}}</script><script data-stub>\n  stub();\n</script>';
+  // Written out, so that `harden-m3-document.mjs` isn't checked against itself. Each is
+  //   printf '%s' '<the text of the script>' | openssl dgst -sha256 -binary | base64
+  const STRICT =
+    "default-src 'none'; script-src 'self' 'unsafe-eval' " +
+    "'sha256-URrTy+Il/Nz0lHojVUx275hWqAWhkSF0VsHbUM4/6Hw=' " +
+    "'sha256-GIysXCknhovWcaO7vGtOucKFtzLKn6zBdVv9ZHiLrC0='; connect-src 'self'";
   const doc = (csp) =>
     `<!DOCTYPE html><html><head>${INLINE}${
       csp ? `<meta http-equiv="Content-Security-Policy" content="${csp}" />` : ''
@@ -193,12 +221,26 @@ function selfTest() {
       },
       expect: /DIVERGED entry/,
     },
+    {
+      name: 'an index.html that the hardened site would serve is caught',
+      write: () => {
+        writeFileSync(join(dir, 'index.html'), doc(null));
+        writeFileSync(join(dir, 'm3.html'), doc(STRICT));
+      },
+      notDeployed: [],
+      expect: /EXPOSED index\.html/,
+    },
+    {
+      name: 'a NEW document that starts the bundler is caught',
+      write: () => writeFileSync(join(dir, 'other.html'), doc(null)),
+      expect: /EXPOSED other\.html/,
+    },
   ];
 
   let failed = 0;
   for (const c of cases) {
     c.write();
-    const problems = checkDistDocuments(dir, POLICY);
+    const problems = checkDistDocuments(dir, POLICY, c.notDeployed ?? ['index.html']);
     const joined = problems.join('\n');
     const ok = c.expect ? c.expect.test(joined) : problems.length === 0;
     console.log(`${ok ? 'PASS' : 'FAIL'}  ${c.name}`);
@@ -222,7 +264,7 @@ if (!existsSync(dist)) {
   console.error(`❌ no ${dist} — run \`npm run build\` first`);
   process.exit(2);
 }
-const problems = checkDistDocuments(dist, expectedPolicy());
+const problems = checkDistDocuments(dist, expectedPolicy(), notDeployedToHardenedSite());
 if (problems.length > 0) {
   console.error('❌ dist document check FAILED (R3-354):\n');
   for (const p of problems) console.error(`  - ${p}`);
@@ -235,5 +277,6 @@ if (problems.length > 0) {
 }
 console.log(
   `✅ dist documents OK — ${REQUIRED_DOCUMENTS.map((d) => d.file).join(', ')} present, ` +
-    'm3.html carries the generated policy, both load the same bundler entry.',
+    'm3.html carries the generated policy, both load the same bundler entry, ' +
+    'and the hardened site serves no other document that starts it.',
 );

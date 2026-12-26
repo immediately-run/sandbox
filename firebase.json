@@ -102,7 +102,20 @@
                     "destination": "/m3.html"
                 }
             ],
+            "redirects": [
+                {
+                    "source": "/index.html",
+                    "destination": "/m3.html",
+                    "type": 302
+                },
+                {
+                    "source": "/",
+                    "destination": "/m3.html",
+                    "type": 302
+                }
+            ],
             "ignore": [
+                "index.html",
                 "**/types/**",
                 "firebase.json",
                 "**/.*",
