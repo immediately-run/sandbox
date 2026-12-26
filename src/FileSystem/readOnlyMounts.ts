@@ -1,13 +1,19 @@
 /**
  * The folders that belong to the bundler, `/node_modules` and `/transpiled`. An app can read them,
- * and can't change them in any way (PRETRANSPILED_ARTIFACTS_SPEC §5.7).
+ * and no call of its `fs` changes them (PRETRANSPILED_ARTIFACTS_SPEC §5.7).
+ *
+ * This prevents mistakes, not attacks: an app runs in the same frame, and only harms itself. It can
+ * still mount another folder in their place with ZenFS's `mount`, which is on `globalThis`, change
+ * ZenFS's own classes or a library at the library's own mount, or write through the bundler, which
+ * it reaches from its own `module`.
  *
  * What is mounted there is a view that refuses every change with `EROFS`. ZenFS has many calls that
  * write, and a path can be relative, a `Buffer` or a link. But all of them end at the mounted
  * filesystem, so none has to be known here. The bundler writes past the view, through this class.
  */
-import { FileSystem, mount, Readonly, umount, type InodeLike } from '@zenfs/core';
+import { FileSystem, isDirectory, mount, Readonly, umount, type InodeLike } from '@zenfs/core';
 import { dirname, resolve } from '@zenfs/core/path';
+import { withErrno } from 'kerium';
 
 class ReadOnlyView extends Readonly(FileSystem) {
   // Private, because an app gets hold of the view: it is a property of every open file.
@@ -26,6 +32,9 @@ class ReadOnlyView extends Readonly(FileSystem) {
     // Otherwise closing a file that was only read stores the date of the read, which is a change too.
     // It would also copy the file into the writable half of `/node_modules`.
     this.attributes.set('no_atime');
+    // `Object.freeze` doesn't freeze what is in a `Map`, so everybody gets a copy of it.
+    const attributes = [...this.attributes];
+    Object.defineProperty(this, 'attributes', { get: () => new Map(attributes) });
   }
 
   usage() {
@@ -60,6 +69,9 @@ class ReadOnlyView extends Readonly(FileSystem) {
   }
 }
 
+// An app that replaced `read` here would change what everybody reads, the bundler too.
+Object.freeze(ReadOnlyView.prototype);
+
 const OWNER = { uid: 0, gid: 0 };
 
 interface Mounted {
@@ -73,7 +85,9 @@ export class ReadOnlyMounts {
 
   /** Mount `fs` so that only this object can change what is in it. */
   mount(mountPoint: string, fs: FileSystem): void {
-    mount(mountPoint, new ReadOnlyView(fs));
+    const view = new ReadOnlyView(fs);
+    mount(mountPoint, view);
+    Object.freeze(view); // only now, because ZenFS's `mount` notes the mount point on it
     this.mounted.set(mountPoint, { fs, done: Promise.resolve() });
   }
 
@@ -102,6 +116,8 @@ class WritablePath {
     const data = new TextEncoder().encode(text);
     return this.inTurn(async (fs) => {
       await mkdirs(fs, dirname(path));
+      // Not with `stat`: `RegistryFS` would fetch the text of a file for its size.
+      if (fs.existsSync(path) && isDirectory(fs.statSync(path))) throw withErrno('EISDIR');
       // Not only if the file isn't there: this keeps the copy-on-write filesystem from fetching the
       // text that is about to be replaced.
       await unlessItExists(fs.createFile(path, { mode: 0o644, ...OWNER }));

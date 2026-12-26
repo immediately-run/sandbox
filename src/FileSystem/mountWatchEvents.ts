@@ -197,7 +197,7 @@ export function watchWithRelay(
 
 /**
  * Wrap the app-facing fs object so its `promises.watch` carries the relay.
- * Outermost of the fs wrappers (outside the EROFS guard and the race-tolerance
+ * Outermost of the fs wrappers (outside the write streams and the race-tolerance
  * wrapper): every watch call lands here first.
  */
 export function withMountWatchRelay<T extends object>(fsObject: T): T {
