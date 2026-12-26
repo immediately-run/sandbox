@@ -285,7 +285,20 @@ describe('M3 per-frame CSP (UI_AS_APPS §G1a / R3-234)', () => {
     it('resolves extensionless routes to the HARDENED document', () => {
       // An app's client-side routes must keep working (value 3), and on this
       // origin they must land on m3.html — never index.html.
-      expect(m3Site.rewrites).toEqual([{ source: '**/!(*.@(js|js.map|html))', destination: '/m3.html' }]);
+      expect(m3Site.rewrites).toContainEqual({ source: '**/!(*.@(js|js.map|html))', destination: '/m3.html' });
+    });
+
+    it('does not publish index.html, and serves the HARDENED document in its place', () => {
+      // Not a redirect: Hosting serves a published `index.html` at `/` too, and at
+      // other spellings of its name. A rewrite only applies where no file is found.
+      expect(m3Site.ignore).toContain('index.html');
+      expect(hosting[0].ignore).not.toContain('index.html');
+      for (const source of ['/', '/index.html']) {
+        expect(m3Site.rewrites).toContainEqual({ source, destination: '/m3.html' });
+      }
+      expect(new Set(m3Site.rewrites.map((r: { destination: string }) => r.destination))).toEqual(
+        new Set(['/m3.html']),
+      );
     });
 
     it('keeps the CORS headers the opaque-origin frame needs for its own chunks', () => {

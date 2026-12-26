@@ -33,9 +33,11 @@
  *    error that names the reason. On its own it is not a boundary: a `blob:` page
  *    or a `srcdoc` child frame has a fresh constructor.
  *  - in the built `m3.html`, `scripts/harden-m3-document.mjs` narrows `script-src`
- *    to this build's own scripts, so such a page can't run the app's script. With
- *    the stub, that closes WebRTC in a browser without the header. The page may
- *    still load the bundler, which refuses to start there (`servedDocumentGuard.ts`).
+ *    to this build's own scripts, so such a page can't run the app's script. The page
+ *    may still load the bundler, which refuses to start there (`servedDocumentGuard.ts`).
+ *  - the hardened origin serves `m3.html` wherever the baseline one serves `index.html`,
+ *    and doesn't publish `index.html` itself. So no document there runs an app without
+ *    the stub.
  *
  * The header has no `<meta>` form, and a dev server serves `src/m3.html` as it is.
  * So `local.immediately.run` has the stub, but neither of the other two.

@@ -98,11 +98,20 @@
             "public": "dist",
             "rewrites": [
                 {
+                    "source": "/",
+                    "destination": "/m3.html"
+                },
+                {
+                    "source": "/index.html",
+                    "destination": "/m3.html"
+                },
+                {
                     "source": "**/!(*.@(js|js.map|html))",
                     "destination": "/m3.html"
                 }
             ],
             "ignore": [
+                "index.html",
                 "**/types/**",
                 "firebase.json",
                 "**/.*",

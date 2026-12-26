@@ -11,9 +11,10 @@
 // Only the `<meta>` is changed. The header in `firebase.json` is static and can't carry
 // a hash that changes per build, so it keeps the wider list. A browser applies both
 // policies, which leaves the stricter one in force. The other documents of that origin
-// have only the wider one: `index.html`, `test-realm.html` (whose own policy also allows
-// inline and `blob:` scripts) and `companion-stage/runner.html`. An app can move its frame
-// there, but its code is gone by then.
+// have only the wider one, and an app can move its frame to them. So none of them may
+// start the bundler, which could run the app again: `index.html` isn't published there,
+// and `test-realm.html` and `companion-stage/runner.html` don't load the bundler.
+// `check-dist-documents.mjs` holds that.
 //
 //   node scripts/harden-m3-document.mjs [distDir]   # part of `npm run build`
 import { createHash } from 'node:crypto';
