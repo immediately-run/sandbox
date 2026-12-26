@@ -9,6 +9,10 @@
  *    knows that it was cut, and closing it stores its own length, not the stream's.
  *  - `createWriteStream(path, { flags })` ignores the flags and always empties the file, also with `a`.
  *  - Without a `start`, a stream begins at 0, also in a file that was opened to append.
+ *  - The file that `createWriteStream(path)` opens is never closed, and nobody else can reach it.
+ *
+ * One difference to Node is left. A stream with a `start` and no `flags` keeps the old text before the
+ * start, where Node has zero bytes: a length can only cut the host's text at its end.
  */
 import { constants, fs as zenFs } from '@zenfs/core';
 
@@ -16,7 +20,12 @@ import { wrapBoundFs, type FsMethod } from './boundFsProxy';
 
 type FileHandle = Awaited<ReturnType<typeof zenFs.promises.open>>;
 type Open = (...args: unknown[]) => Promise<FileHandle>;
-type StreamOptions = ConstructorParameters<typeof zenFs.WriteStream>[0] & { flags?: string; mode?: number };
+type StreamOptions = ConstructorParameters<typeof zenFs.WriteStream>[0] & {
+  flags?: string;
+  mode?: number;
+  autoDestroy?: boolean;
+  destroy?: (error: Error | null, done: (error?: Error | null) => void) => void;
+};
 
 function streamThrough(file: FileHandle): FileHandle {
   file.writableWebStream = ({ start } = {}) => {
@@ -28,8 +37,8 @@ function streamThrough(file: FileHandle): FileHandle {
         await file.write(chunk, 0, chunk.byteLength, position);
         if (position !== undefined) position += chunk.byteLength;
       },
-      // `fs.createWriteStream` never closes its file. So this stores what closing it would: the dates,
-      // and the length of a file that was emptied and got no text.
+      // The file may stay open for long. So this stores what closing it would: the dates, and the
+      // length of a file that was emptied and got no text.
       close: () => file.sync(),
     });
   };
@@ -50,11 +59,35 @@ const wrapPromises = (promises: Record<string, unknown>): Record<string, unknown
 export function withWriteStreams<T extends { promises: object }>(boundFs: T): T {
   return wrapBoundFs(boundFs, wrapPromises, (prop, fn, target) => {
     if (prop !== 'createWriteStream') return fn.bind(target);
-    return (path: unknown, given: BufferEncoding | StreamOptions = {}) => {
-      const options: StreamOptions = typeof given === 'string' ? { encoding: given } : given;
+    return (path: unknown, given?: BufferEncoding | StreamOptions | null) => {
+      const options: StreamOptions = typeof given === 'string' ? { encoding: given } : given ?? {};
       const { open } = target.promises as { open: Open };
       const file = open(path, options.flags ?? 'w', options.mode);
-      return new zenFs.WriteStream(options, file.then(streamThrough));
+      const letGo = (opened: FileHandle) => {
+        // At the end of the text everything is stored. After a refused write the size counts text that
+        // never arrived, and storing it could cut the old text.
+        opened['vfs']['dirty'] = false;
+        (target as unknown as typeof zenFs).closeSync(opened.fd);
+      };
+      const stream = new zenFs.WriteStream(
+        {
+          ...options,
+          // The stream then destroys itself when it ends and when it fails, so this is always called.
+          autoDestroy: true,
+          destroy: (error, done) => {
+            const finish = () => done(error);
+            file.then(letGo).then(finish, finish);
+          },
+        } as StreamOptions,
+        file.then(streamThrough),
+      );
+      // ZenFS's `close` destroys the stream, and the text that it still holds would be lost.
+      stream.close = (done) => {
+        if (done && stream.closed) queueMicrotask(() => done(null));
+        else if (done) stream.once('close', () => done(null));
+        stream.end();
+      };
+      return stream;
     };
   });
 }

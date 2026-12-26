@@ -2,7 +2,7 @@
  * @jest-environment jsdom
  *
  * IR-312 — an app's shorter text and its length reach the host in one request. IR-317 — an app can
- * also write with a stream.
+ * also write with a stream. IR-352 — the stream closes the file that it opened.
  *
  * This boots the real frame, mounts both of its filesystems over real ports, and saves through the
  * `fs` that app code gets. ZenFS decides what is sent. Only the bundler is a stand-in.
@@ -320,6 +320,31 @@ describe.each(['/app', '/mnt/abc'] as const)('a stream to %s', (at) => {
     };
     await expect(stream(toPath(), 'NE', 'W')).rejects.toThrow('refused');
     expect(await text()).toBe('the good text');
+  });
+
+  it.each([
+    ['ends', 'w', 'NEW'],
+    ['is refused', 'w', 'the good text'],
+    ['is refused', 'a', 'the good text'],
+  ])('closes its file when it %s, opened with `%s`', async (how, flags, expected) => {
+    // ZenFS numbers a file one higher than the highest that is open.
+    const nextNumber = async () => {
+      const file = await appFs().open(path);
+      await file.close();
+      return file.fd;
+    };
+    const before = await nextNumber();
+    if (how === 'is refused') {
+      host.before = (method) => {
+        if (method === 'write') throw refusal();
+      };
+    }
+    const out = toPath({ flags }) as NodeJS.WritableStream;
+    const closed = new Promise((resolve) => out.on('close', resolve));
+    await stream(out, 'NEW').catch(() => undefined);
+    await closed;
+    expect(await nextNumber()).toBe(before);
+    expect(await text()).toBe(expected);
   });
 
   it('writes to the open file that it was made for, when two of one path are open', async () => {
