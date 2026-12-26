@@ -2163,18 +2163,39 @@ export class Bundler {
       // that imported it are re-transformed in its place: while they still import it
       // they fail with the honest "Cannot find module <deleted> from <importer>", and
       // once they are rewritten without the import they compile clean.
+      //
+      // A changed path that is NOT in the graph but is a file now has APPEARED (created,
+      // or recreated after a delete). Nothing in the graph depends on it yet — but a
+      // module whose last compile failed to resolve an import may have been looking for
+      // exactly this file, and nothing else would ever retry it: the preview stayed on
+      // "Cannot find module" until the importer was edited or the page reloaded. So every
+      // module that failed on an unresolved import is re-transformed: those still missing
+      // their file fail the same way again, and the one that wanted this file compiles.
       const toRetransform = new Set<string>();
+      let fileAppeared = false;
       for (const changedFile of changedFiles) {
-        if (!this.getModule(changedFile)) continue;
+        if (!this.getModule(changedFile)) {
+          if (!fileAppeared && (await this.fs.isFileAsync(changedFile))) fileAppeared = true;
+          continue;
+        }
         if (await this.fs.isFileAsync(changedFile)) {
           toRetransform.add(changedFile);
           continue;
         }
         this.modules.delete(changedFile);
+        // Its transpiled bytes go with it (§5.3 reset-delete): a file recreated at the
+        // same path is not in the graph, so its load `consult`s the artifact store, and a
+        // surviving write-through would serve the DELETED file's compile in its place.
+        this.artifactStore.invalidate(changedFile);
         for (const importer of this.getInitiators(changedFile)) {
           if (importer !== changedFile && this.getModule(importer)) toRetransform.add(importer);
         }
         this.initiators.delete(changedFile);
+      }
+      if (fileAppeared) {
+        for (const [path, module] of this.modules) {
+          if (isUnresolvedImportError(module.compilationError)) toRetransform.add(path);
+        }
       }
       const promises = [];
       for (const path of toRetransform) {
@@ -2501,4 +2522,11 @@ export class Bundler {
       replaceHTML(html);
     }
   }
+}
+
+/** A compile that failed because an import did not resolve to a file (the resolver's
+ *  `ModuleNotFoundError`). Matched by code, as other failures are not cured by a file
+ *  appearing and re-transforming them would only repeat the same error. */
+function isUnresolvedImportError(err: unknown): boolean {
+  return (err as { code?: unknown } | null)?.code === 'MODULE_NOT_FOUND';
 }
