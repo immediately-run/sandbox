@@ -64,16 +64,7 @@ import type { FrontmatterParseResult } from '@immediately-run/transpiler';
 import { deriveFrontmatter } from './frontmatterRow';
 import { withHeadings } from './headings';
 import { isFrontmatterSource } from './frontmatterSource';
-import {
-  bindContext,
-  CopyOnWrite,
-  InMemory,
-  mount,
-  mounts,
-  umount,
-  resolveMountConfig,
-  fs as zenfs,
-} from '@zenfs/core';
+import { bindContext, CopyOnWrite, InMemory, mounts, resolveMountConfig, fs as zenfs } from '@zenfs/core';
 
 export type TransformationQueue = NamedPromiseQueue<Module>;
 export type MetadataChange = {
@@ -502,16 +493,12 @@ export class Bundler {
       readable: new RegistryFS(this.moduleRegistry, this.registryFetcher),
       writable: { backend: InMemory, label: 'node_modules-writable' },
     });
-    // Lazy immutable package reads must not copy files into the CoW merely to
-    // update atime. Concurrent readers otherwise race in ZenFS copyForWrite
-    // (EEXIST), and a read-up manifest can outlive a registry metadata update.
-    nodeModulesFs.attributes.set('no_atime');
     await this.materializeMountPoint('/node_modules');
-    mount('/node_modules', nodeModulesFs);
+    this.fs.readOnlyMounts.mount('/node_modules', nodeModulesFs);
 
     const transpiledFs = await resolveMountConfig({ backend: InMemory, label: 'transpiled' });
     await this.materializeMountPoint('/transpiled');
-    mount('/transpiled', transpiledFs);
+    this.fs.readOnlyMounts.mount('/transpiled', transpiledFs);
 
     // The resolver's empty-module shim (EMPTY_SHIM = '/empty.js', resolver/utils)
     // needs a real file to read. It lives on the root tmpfs (not a mount), written
@@ -1159,6 +1146,19 @@ export class Bundler {
     });
   }
 
+  /** Both the boot entry and a dynamic import can reach an adopted SDK module
+   * whose imports have yet to enter the transform queue. */
+  async compileModuleGraph(path: string): Promise<Module> {
+    try {
+      const entry = await this.transformModule(path);
+      await this.moduleFinishedPromise(path);
+      return entry;
+    } finally {
+      // A refused file reads as absent, so name the refusal, not the import that missed it.
+      this.moduleRegistry.assertIntegrity();
+    }
+  }
+
   async moduleFinishedPromise(id: string, moduleIds: Set<string> = new Set()): Promise<any> {
     if (moduleIds.has(id)) return;
 
@@ -1416,7 +1416,7 @@ export class Bundler {
     for (const target of targets) {
       if (!this.gitLibraryAliases.has(target)) continue;
       try {
-        umount(target);
+        this.fs.readOnlyMounts.umount(target);
       } catch {
         /* already gone — fine */
       }
@@ -1454,8 +1454,7 @@ export class Bundler {
    * — which is why `addRoot` still runs. The artifact win of R3-290 is preserved; it simply
    * arrives through the consult rather than through adoption.
    *
-   * Read-only comes for free: the aliased fs is the host's `ro` mount, so a write into a
-   * library rejects at the same boundary it always did.
+   * The alias is read-only to the app, as all of `/node_modules` is (`readOnlyMounts.ts`).
    *
    * Idempotent: re-registering re-points the alias at the current mount.
    */
@@ -1475,16 +1474,16 @@ export class Bundler {
     // before the mount, or the mkdir lands inside the mounted library instead.
     const parent = target.slice(0, target.lastIndexOf('/'));
     try {
-      await zenfs.promises.mkdir(parent, { recursive: true });
+      await this.fs.readOnlyMounts.behind(parent)?.mkdir();
     } catch {
       /* already there — fine */
     }
     try {
-      umount(target);
+      this.fs.readOnlyMounts.umount(target);
     } catch {
       /* not previously aliased — fine */
     }
-    mount(target, libFs);
+    this.fs.readOnlyMounts.mount(target, libFs);
     this.gitLibraryAliases.add(target);
     await this.captureGitLibraryDependencies(moduleName, target);
     // The library's cache zip carries its own pre-transpiled artifacts + manifest sidecar,
@@ -2324,14 +2323,7 @@ export class Bundler {
     logger.debug('Resolved entrypoint:', resolvedEntryPoint);
 
     // Transform entrypoint and deps
-    let entryModule: Module;
-    try {
-      entryModule = await this.transformModule(resolvedEntryPoint);
-      await this.moduleFinishedPromise(resolvedEntryPoint);
-    } finally {
-      // A refused file reads as absent, so name the refusal, not the import that missed it.
-      this.moduleRegistry.assertIntegrity();
-    }
+    const entryModule = await this.compileModuleGraph(resolvedEntryPoint);
     logger.debug('Bundling finished, manifest:');
     logger.debug(this.modules);
 

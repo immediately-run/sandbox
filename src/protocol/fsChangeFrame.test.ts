@@ -20,11 +20,10 @@ const mockBundler = {
 
 jest.mock('../bundler/bundler', () => ({ Bundler: jest.fn(() => mockBundler) }));
 jest.mock('../error-listener', () => ({ listenToRuntimeErrors: jest.fn() }));
-jest.mock('@zenfs/core/backends/port.js', () => ({ Port: {} }));
+jest.mock('../FileSystem/hostPort', () => ({ openHostPort: jest.fn(async () => ({ attributes: new Map() })) }));
 jest.mock('@zenfs/core', () => ({
   bindContext: jest.fn(() => ({ fs: { promises: {} } })),
   configure: jest.fn(async () => undefined),
-  resolveMountConfig: jest.fn(async () => ({ attributes: new Map() })),
   mount: jest.fn(),
   umount: jest.fn(),
   fs: { promises: { mkdir: jest.fn(async () => undefined) }, existsSync: () => true, mkdirSync: jest.fn() },

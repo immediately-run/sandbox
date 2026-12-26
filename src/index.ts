@@ -1,5 +1,4 @@
-import { bindContext, configure, fs, mount, resolveMountConfig, umount } from '@zenfs/core';
-import { Port } from '@zenfs/core/backends/port.js';
+import { bindContext, configure, fs, mount, umount } from '@zenfs/core';
 
 import { AuthService } from './auth/AuthService';
 import { REQUEST_AUTH_STATE_MESSAGE } from './auth/authState';
@@ -12,8 +11,9 @@ import { ErrorRecord, listenToRuntimeErrors } from './error-listener';
 import { CompilationError } from './errors/CompilationError';
 import { EvaluationError } from './errors/positionFromStack';
 import { errorMessage } from './errors/util';
-import { withReadOnlyMounts } from './FileSystem/readOnlyMounts';
+import { openHostPort } from './FileSystem/hostPort';
 import { withRaceTolerance } from './FileSystem/raceTolerance';
+import { withWriteStreams } from './FileSystem/writeStreams';
 import { mountWatchRelay, withMountWatchRelay } from './FileSystem/mountWatchEvents';
 import { FormFactorService } from './formFactor/FormFactorService';
 import { REQUEST_FORM_FACTOR_MESSAGE } from './formFactor/formFactorState';
@@ -112,7 +112,7 @@ class SandpackInstance {
   private filesChanged = new FilesChangedAnnouncer(logger.error);
   // The repo's Port-backed fs (mounted at /app); kept so it can also be
   // dual-mounted at its canonical /mnt/{hash} address (§11.2, handleRepoMount).
-  private repoPortFs?: Awaited<ReturnType<typeof resolveMountConfig>>;
+  private repoPortFs?: Awaited<ReturnType<typeof openHostPort>>;
   private template!: string;
   private lastHeight: number = 0;
   private resizePollingTimer: NodeJS.Timer | undefined;
@@ -214,10 +214,6 @@ class SandpackInstance {
     // Likewise ask the parent to (re-)announce any mounts that already exist.
     this.messageBus.sendMessage(REQUEST_MOUNTS_MESSAGE);
 
-    // The zenfs `Port` backend accepts any WebMessagePort-shaped object; the
-    // DOM `MessagePort` satisfies this structurally even though TS's union
-    // also includes `WebSocket`.
-
     await configure({
       onlySyncOnClose: true,
       disableAccessChecks: true,
@@ -232,19 +228,7 @@ class SandpackInstance {
         output: console.debug,
       },
     });
-    // Generous RPC timeout: each `fs.*` call here is an RPC round-trip to the
-    // parent, served on the parent's main thread. During rapid edits the parent
-    // is busy (React re-renders, editor work), so a tight timeout makes reads
-    // spuriously time out — and the late response then throws "Invalid RPC id"
-    // (a timed-out request is removed before its response arrives), breaking the
-    // preview. 30s is a safety net for genuinely lost messages, not normal load.
-    const portfs = await resolveMountConfig({
-      backend: Port,
-      port: fsPort as any,
-      disableAsyncCache: true,
-      timeout: 30000,
-    });
-    portfs.attributes.set('no_atime', true);
+    const portfs = await openHostPort(fsPort);
     await materializeMountPoint(APP_ROOT);
     mount(APP_ROOT, portfs);
     // Keep the repo fs object so we can ADDITIONALLY dual-mount it at its uniform
@@ -268,11 +252,9 @@ class SandpackInstance {
     // goes to the parent over the Port — which the parent observes at its
     // `attachFS` hook and reflects in the editor. Async APIs only: the Port
     // bridge is request/response and can't service synchronous fs calls.
-    // App-facing hardening (R3-48 G0-3 + G0-4): the bundler-owned mounts
-    // `/node_modules` and `/transpiled` are now reachable on this shared fs, but
-    // their contents belong to the bundler. Wrap the bound fs so any app-code write
-    // under those prefixes fails `EROFS` (incl. new-file creation); `/app` writes
-    // still cross the Port to the parent.
+    // The bundler's own mounts, `/node_modules` and `/transpiled`, are on this shared fs too.
+    // They refuse every change themselves (`FileSystem/readOnlyMounts.ts`). `/app` writes
+    // cross the Port to the parent.
     // R3-409 (OUTERMOST): `fs.promises.watch` also carries the mount relay —
     // remote (server-side) changes on a space mount arrive as watch events,
     // merged with core's local ones (`mountWatchEvents.ts`).
@@ -280,17 +262,17 @@ class SandpackInstance {
     // R3-408 (inner): the fs apps seed through is race-tolerant — a StrictMode
     // double-boot must not see EEXIST/ENOENT for concurrent recursive mkdirs,
     // concurrent creates of the same new file, or creates racing their parent's
-    // mkdir. The EROFS guard rejects before anything is retried, so a
-    // read-only violation never loops through a retry.
+    // mkdir.
+    //
+    // IR-317: between them, an app's write streams write through their open file (`writeStreams.ts`).
     (globalThis as any).__sandpackSharedFs = withMountWatchRelay(
-      withReadOnlyMounts(
+      withWriteStreams(
         withRaceTolerance(
           bindContext({
             root: '/',
             pwd: APP_ROOT,
           }).fs,
         ),
-        ['/node_modules', '/transpiled'],
       ),
     );
 
@@ -545,16 +527,7 @@ class SandpackInstance {
     // healthy dispatched boot teaches readers to ignore the word. Every other failure
     // still throws out to the caller's `.catch(logger.error)`.
     const outcome = await applyMountAdd(mountDescriptor.path, {
-      resolve: async () => {
-        const mountfs = await resolveMountConfig({
-          backend: Port,
-          port: port as any,
-          disableAsyncCache: true,
-          timeout: 30000,
-        });
-        mountfs.attributes.set('no_atime', true);
-        return mountfs;
-      },
+      resolve: () => openHostPort(port),
       umount,
       materialize: materializeMountPoint,
       mount,

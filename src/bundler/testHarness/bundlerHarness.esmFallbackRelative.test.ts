@@ -1,7 +1,6 @@
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { PLATFORM_CORE_JS_VERSION } from '@immediately-run/transpiler';
-import { mounts } from '@zenfs/core';
 
 import { createBundlerHarness, installEvalGlobals, type BundlerHarness } from './bundlerHarness';
 import { underAppRoot } from '../../fsLayout';
@@ -278,7 +277,9 @@ it('loads declared dependencies on demand at their published range, sharing conc
 });
 
 it('concurrent immutable package reads never copy files up solely to update atime', async () => {
-  const cow = mounts.get('/node_modules') as unknown as { writable: { exists(path: string): Promise<boolean> } };
+  const cow = h.bundler.fs.readOnlyMounts['mounted'].get('/node_modules')!.fs as unknown as {
+    writable: { exists(path: string): Promise<boolean> };
+  };
   // This path has not been opened by the resolver or compiler above.
   expect(await cow.writable.exists('/core-js/leaf/index.cjs')).toBe(false);
   const file = 'unused/read-race.js';

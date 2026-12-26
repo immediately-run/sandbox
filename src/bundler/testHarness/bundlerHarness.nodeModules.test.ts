@@ -60,12 +60,23 @@ describe('G0-4 [harness] /node_modules + /transpiled mount routing', () => {
   it('serves a /transpiled tmpfs round-trip off the mount — zero Port traffic', async () => {
     // /transpiled is an InMemory tmpfs mount the bundler owns; writing + reading it must
     // never touch the parent-hosted /app Port.
-    await fs.promises.writeFile('/transpiled/out.js', 'compiled output');
+    await h.bundler.fs.writeFile('/transpiled/out.js', 'compiled output');
     const content = await fs.promises.readFile('/transpiled/out.js', 'utf8');
 
     expect(content).toBe('compiled output');
     expect(h.portOps).toEqual([]);
   });
+
+  it.each(['/node_modules/leftpad/index.js', '/node_modules/new.js', '/transpiled/new.js'])(
+    'lets only the bundler write %s',
+    async (path) => {
+      await expect(fs.promises.writeFile(path, 'by the app')).rejects.toMatchObject({ code: 'EROFS' });
+      await h.bundler.fs.writeFile(path, 'by the bundler');
+      expect(await fs.promises.readFile(path, 'utf8')).toBe('by the bundler');
+      await h.bundler.fs.deleteFile(path);
+      await expect(fs.promises.readFile(path, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    },
+  );
 
   it('a /node_modules read does not appear on the /app Port even alongside an /app read', async () => {
     // Sanity: an /app read DOES cross the Port, proving the spy is live — so the empty

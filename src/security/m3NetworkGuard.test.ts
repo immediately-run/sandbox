@@ -59,18 +59,22 @@ const load = (query: string): JobWindow => {
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 describe('the script of m3.html (ASYNC_EXECUTION_SPEC R-AX-41): network the policy cannot govern', () => {
-  it('runs before every other script', () => {
-    const first = /<script[^>]*>/.exec(html.replace(/<!--[\s\S]*?-->/g, ''));
-    expect(first?.[0]).toBe('<script>');
+  it('runs before every other script but the WebRTC stub', () => {
+    const scripts = [...html.replace(/<!--[\s\S]*?-->/g, '').matchAll(/<script[^>]*>/g)].map((tag) => tag[0]);
+    expect(scripts.slice(0, 2)).toEqual(['<script data-m3-webrtc-stub>', '<script>']);
     expect(html.indexOf('/^(webkit|moz)?RTC/')).toBeLessThan(html.indexOf('<script type="module"'));
   });
 
   it.each(['?href=x', '?unattended=1&href=x'])(
-    'leaves no WebRTC constructor, and no way to put one back (%s)',
+    'leaves no WebRTC constructor that works, and no way to put one back (%s)',
     (query) => {
       const window = load(query);
+      // The stub of m3.html (`m3Csp.test.ts`) has these two, and this script leaves them to it.
+      for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection']) {
+        expect(() => new window[name]()).toThrow(/^WebRTC is not available to this app\./);
+      }
+      for (const name of ['RTCDataChannel', 'RTCIceTransport']) expect(window[name]).toBeUndefined();
       for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel', 'RTCIceTransport']) {
-        expect(window[name]).toBeUndefined();
         expect(Object.getOwnPropertyDescriptor(window, name)).toMatchObject({ writable: false, configurable: false });
       }
     },
