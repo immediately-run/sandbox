@@ -3,6 +3,7 @@
  *
  * IR-312 — an app's shorter text and its length reach the host in one request. IR-317 — an app can
  * also write with a stream. IR-352 — the stream closes the file that it opened.
+ * IR-365 — it keeps the text that was written before it was destroyed.
  *
  * This boots the real frame, mounts both of its filesystems over real ports, and saves through the
  * `fs` that app code gets. ZenFS decides what is sent. Only the bundler is a stand-in.
@@ -344,6 +345,26 @@ describe.each(['/app', '/mnt/abc'] as const)('a stream to %s', (at) => {
     await stream(out, 'NEW').catch(() => undefined);
     await closed;
     expect(await nextNumber()).toBe(before);
+    expect(await text()).toBe(expected);
+  });
+
+  it.each([
+    ['a', false, 'the good textNEW'],
+    ['as', false, 'the good textNEW'],
+    ['w', false, 'NEW'],
+    ['a', true, 'the good text'],
+    ['w', true, 'the good text'],
+  ])('destroyed during a write, opened with `%s` and refused: %j, leaves "%s"', async (flags, isRefused, expected) => {
+    host.before = (method) => {
+      if (isRefused && method === 'write') throw refusal();
+    };
+    const out = wholeFs().createWriteStream(path, { flags } as never);
+    out.on('error', () => undefined);
+    const written = new Promise((resolve) => out.write(Buffer.from('NEW'), resolve));
+    const closed = new Promise((resolve) => out.on('close', resolve));
+    out.destroy();
+    expect(Boolean(await written)).toBe(isRefused);
+    await closed;
     expect(await text()).toBe(expected);
   });
 

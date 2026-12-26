@@ -17,7 +17,7 @@ import {
 
 import { withRaceTolerance } from './raceTolerance';
 import { ReadOnlyMounts } from './readOnlyMounts';
-import { withWriteStreams } from './writeStreams';
+import { withFileStreams } from './fileStreams';
 
 Object.assign(globalThis, { ReadableStream, WritableStream }); // every browser has them, but Jest doesn't pass them on
 
@@ -49,7 +49,7 @@ beforeEach(async () => {
   await mounts.behind('/transpiled/y.js')!.writeFile(TEXT);
 
   // The same layers as in `src/index.ts`.
-  app = withWriteStreams(withRaceTolerance(bindContext({ root: '/', pwd: '/app' }).fs));
+  app = withFileStreams(withRaceTolerance(bindContext({ root: '/', pwd: '/app' }).fs));
 });
 
 afterEach(() => {

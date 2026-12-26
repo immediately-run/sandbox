@@ -1,7 +1,7 @@
 /**
  * The proxy shape both app-facing `fs` wrappers are built on.
  *
- * `withWriteStreams` (IR-317) and `withRaceTolerance` (the
+ * `withFileStreams` (IR-317) and `withRaceTolerance` (the
  * R3-408 retry semantics) each wrap the bound `fs` object handed to app code,
  * one layered outside the other, and each needs the same three decisions
  * before it can differ:
