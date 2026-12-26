@@ -55,6 +55,7 @@ import { FilesChangedAnnouncer, FsChangeGate, applyMountChange, applyWorktreeBat
 // read the SDK's number out of a sibling checkout. See protocol/version.ts.
 import { SDK_PROTOCOL_VERSION, handshakePayload } from './protocol/version';
 import { installModuleWorkerGuard } from './security/moduleWorkerGuard';
+import { assertServedDocument } from './security/servedDocumentGuard';
 import { applyThemeCanvas } from './theme/themeCanvas';
 import { ThemeService } from './theme/ThemeService';
 import { REQUEST_THEME_MESSAGE } from './theme/themeState';
@@ -65,6 +66,9 @@ import { ParentImmutableFetchResult, registerParentImmutableFetch } from './util
 import * as logger from './utils/logger';
 import { VcsService } from './vcs/VcsService';
 import { REQUEST_VCS_STATE_MESSAGE } from './vcs/vcsState';
+
+// First of all, so that a page an app made never gets a bundler that listens to it.
+assertServedDocument();
 
 // R3-328: installed before ANY app module evaluates — with the import.meta shim live,
 // `new Worker(new URL('./x', import.meta.url))` now resolves to a virtual module-space
