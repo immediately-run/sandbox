@@ -13,7 +13,7 @@
     "src/bundler/module-registry/esm-fallback.ts": 3,
     "src/bundler/module-registry/index.ts": 4,
     "src/bundler/module-registry/module-cdn.ts": 10,
-    "src/bundler/module/Evaluation.ts": 19,
+    "src/bundler/module/Evaluation.ts": 3,
     "src/bundler/module/HMR.ts": 5,
     "src/bundler/module/Module.ts": 4,
     "src/bundler/module/eval.ts": 2,
