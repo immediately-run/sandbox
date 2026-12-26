@@ -3,12 +3,14 @@
  *
  * IR-312 — an app's shorter text and its length reach the host in one request.
  *
+ * Also after a refused write (IR-321), which leaves ZenFS with a size that the file never had.
+ *
  * This boots the real frame, mounts both of its filesystems over real ports, and saves through the
  * `fs` that app code gets. ZenFS decides what is sent. Only the bundler is a stand-in.
  */
 import { MessageChannel, type MessagePort as NodePort } from 'worker_threads';
 import { InMemory, mounts, type FileSystem } from '@zenfs/core';
-import { attachFS, Port } from '@zenfs/core/backends/port.js';
+import { attachFS, Port, type PortFS } from '@zenfs/core/backends/port.js';
 
 const mockBundler = {
   setupModuleMounts: jest.fn(async () => undefined),
@@ -24,6 +26,8 @@ jest.mock('../error-listener', () => ({ listenToRuntimeErrors: jest.fn() }));
 
 type Fs = typeof import('@zenfs/core').fs;
 const appFs = () => (globalThis as unknown as { __sandpackSharedFs: Fs }).__sandpackSharedFs.promises;
+
+type Handle = Awaited<ReturnType<Fs['promises']['open']>>;
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 const fromParent = (data: Record<string, unknown>, port: NodePort) =>
@@ -41,6 +45,8 @@ function serve() {
     port: port2,
     /** What each `write` asked for: the text, where it goes, and the length if it names one. */
     writes: [] as unknown[][],
+    /** Whether a `touch` succeeds without changing the length. */
+    keepsLength: false,
     /** Called before each request is carried out. It may refuse it. */
     before: undefined as ((method: 'write' | 'touch') => void | Promise<void>) | undefined,
     text: async (path: string) => {
@@ -60,12 +66,12 @@ function serve() {
       host.writes.push([Buffer.from(data).toString(), offset, ...rest]);
       await host.before?.('write');
       await write(path, data, offset);
-      const size = rest[0] ?? Math.max((await store.stat(path)).size, offset + data.length);
-      await touch(path, { size });
+      const size = Math.max((await store.stat(path)).size, offset + data.length);
+      await touch(path, { size: Math.min(rest[0] ?? size, size) });
     },
     touch: async (...args: Parameters<FileSystem['touch']>) => {
       await host.before?.('touch');
-      await touch(...args);
+      if (!host.keepsLength) await touch(...args);
     },
   });
   attachFS(port1 as never, store);
@@ -93,6 +99,7 @@ describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
 
   beforeEach(async () => {
     host.before = undefined;
+    host.keepsLength = false;
     await appFs().writeFile(path, 'the good text');
     host.writes.length = 0;
   });
@@ -190,6 +197,74 @@ describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
     await file.close();
   });
 
+  it.each([
+    ['at once', async () => undefined],
+    ['after a `sync`', (file: Handle) => file.sync()],
+  ])('sends the length of what it writes %s after a refused longer text', async (_, meanwhile) => {
+    const file = await appFs().open(path, 'w');
+    host.before = () => {
+      throw refusal();
+    };
+    await expect(file.write('a longer text that is refused', 0)).rejects.toMatchObject({ code: 'EIO' });
+    host.before = undefined;
+    // site-main's host answers this with success, but keeps the length: it knows of the refusal.
+    host.keepsLength = true;
+    await meanwhile(file);
+    host.keepsLength = false;
+    await file.write('NEW', 0);
+    expect(host.writes.at(-1)).toEqual(['NEW', 0, 3]);
+    expect(await host.text('/f.txt')).toBe('NEW');
+    await file.write('!', 3);
+    await file.close();
+    expect(host.writes.at(-1)).toEqual(['!', 3]);
+    expect(await host.text('/f.txt')).toBe('NEW!');
+  });
+
+  it.each(['sync', 'write'] as const)(
+    'closes a file at its own length after a refused write and a %s',
+    async (then) => {
+      const file = await appFs().open(path, 'r+');
+      host.before = () => {
+        throw refusal();
+      };
+      await expect(file.write(', and more', 13)).rejects.toMatchObject({ code: 'EIO' });
+      host.before = undefined;
+      host.keepsLength = true;
+      if (then === 'sync') await file.sync();
+      else await file.write('THE', 0);
+      host.keepsLength = false;
+      await file.chmod(0o600);
+      await file.close();
+      expect(await host.text('/f.txt')).toBe(then === 'sync' ? 'the good text' : 'THE good text');
+    },
+  );
+
+  it('keeps the whole of a long text when a short one is written at the same moment', async () => {
+    const file = await appFs().open(path, 'w');
+    await Promise.all([file.write('abcdef', 0), file.write('X', 0)]);
+    expect(host.writes).toEqual([
+      ['abcdef', 0, 6],
+      ['X', 0, 6],
+    ]);
+    await file.close();
+    expect(await host.text('/f.txt')).toBe('Xbcdef');
+  });
+
+  it('sends the length of a file that was cut and then made longer', async () => {
+    const file = await appFs().open(path, 'r+');
+    await file.truncate(3);
+    await file.truncate(6);
+    await file.write('T', 0);
+    expect(host.writes).toEqual([['T', 0, 6]]);
+    await file.close();
+  });
+
+  it('waits 30 seconds for an answer, and keeps no copy and no date of the last read', () => {
+    const mounted = mounts.get(at)! as PortFS;
+    expect(mounted.timeout).toBe(30000);
+    expect([...mounted.attributes.keys()]).toEqual(expect.arrayContaining(['no_async_preload', 'no_atime']));
+  });
+
   it('sends each file its own length when two are saved at the same moment', async () => {
     await appFs().writeFile(`${at}/g.txt`, 'another good text');
     host.writes.length = 0;
@@ -217,7 +292,11 @@ describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
     const file = await appFs().open(path, 'r+');
     await file.truncate(3);
     await mounts.get(at)!.write('/f.txt', Buffer.from('!'), 13);
-    expect(host.writes).toEqual([['!', 13]]);
+    await file.write('T', 0);
+    expect(host.writes).toEqual([
+      ['!', 13],
+      ['T', 0, 3],
+    ]);
     await file.close();
   });
 });
