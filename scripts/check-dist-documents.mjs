@@ -62,6 +62,17 @@ const entryScript = (html) => {
 };
 
 /**
+ * Whether the script that takes the WebRTC constructors away is the first one the document
+ * runs. The build adds scripts of its own, and one that ran sooner could keep a constructor.
+ * The import map it adds is data, and runs nothing.
+ */
+const guardRunsFirst = (html) => {
+  const scripts = [...html.replace(/<!--[\s\S]*?-->/g, '').matchAll(/<script([^>]*)>([\s\S]*?)<\/script>/gi)];
+  const first = scripts.find(([, attributes]) => !/type="importmap"/i.test(attributes));
+  return first !== undefined && first[2].includes('RTC');
+};
+
+/**
  * Read the expected policy out of the SOURCE OF TRUTH rather than restating it.
  * `m3Csp.ts` is TypeScript, so rather than compile it, take the policy from the
  * checked-in `src/m3.html` — which `src/security/m3Csp.test.ts` already gates
@@ -103,6 +114,9 @@ export function checkDistDocuments(distDir, expected) {
             `    expected: ${expected}`,
         );
       }
+      if (!guardRunsFirst(html)) {
+        problems.push(`UNGUARDED ${file} — its first script is not the one that takes WebRTC away.`);
+      }
     }
   }
 
@@ -125,13 +139,14 @@ export function checkDistDocuments(distDir, expected) {
 
 // ── self-test ────────────────────────────────────────────────────────────────
 // Fault injection, not inspection: build a good fixture, prove it passes, then
-// break it three ways and prove each one is caught by name.
+// break it and prove each one is caught by name.
 function selfTest() {
   const dir = mkdtempSync(join(tmpdir(), 'dist-doc-selftest-'));
   const POLICY = "default-src 'none'; connect-src 'self'";
+  const GUARD = '<script type="importmap">{}</script><script>/^RTC/</script>';
   const doc = (csp) =>
     `<!DOCTYPE html><html><head>${
-      csp ? `<meta http-equiv="Content-Security-Policy" content="${csp}" />` : ''
+      csp ? `<meta http-equiv="Content-Security-Policy" content="${csp}" />${GUARD}` : ''
     }</head><body><script type="module" src="./index.abc123.js"></script></body></html>`;
 
   const cases = [
@@ -166,6 +181,14 @@ function selfTest() {
         writeFileSync(join(dir, 'm3.html'), doc("default-src 'none'"));
       },
       expect: /STALE m3\.html/,
+    },
+    {
+      name: 'an m3.html whose guard is not its FIRST script is caught',
+      write: () => {
+        writeFileSync(join(dir, 'index.html'), doc(null));
+        writeFileSync(join(dir, 'm3.html'), doc(POLICY).replace(GUARD, `<script src="./early.js"></script>${GUARD}`));
+      },
+      expect: /UNGUARDED m3\.html/,
     },
     {
       name: 'two documents on DIFFERENT bundlers are caught',

@@ -4,8 +4,9 @@
     <meta charset="UTF-8" />
     <!--
       The M3 (stranger-app) frame document — UI_AS_APPS_SPEC §G1a / TRUST_MODES_SPEC §6,
-      roadmap R3-234. Byte-identical to `index.html` apart from the CSP below, so that an
-      M3 app runs the SAME bundler as every other stance and only its egress differs.
+      roadmap R3-234. Byte-identical to `index.html` apart from the CSP and the script below,
+      so that an M3 app runs the SAME bundler as every other stance and only its egress
+      differs.
 
       The host points a frame at this document instead of `index.html` when it resolves
       the app's stance to M3; M0-M2 keep `index.html` and therefore no CSP at all.
@@ -19,6 +20,71 @@
       http-equiv="Content-Security-Policy"
       content="default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: data:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' blob: data:; img-src 'self' blob: data:; media-src 'self' blob: data:; font-src 'self' blob: data:; connect-src 'self' blob: data: https://sandpack-cdn-staging.blazingly.io/dep_tree/ https://sandpack-cdn-staging.blazingly.io/package/ https://unpkg.com/ https://registry.npmjs.org/core-js/-/ https://esm.sh/ https://immediately-run.github.io/immediately-run-sdk/; frame-src 'none'; child-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
     />
+    <script>
+      // Closes what the policy above cannot. WebRTC sends packets to any host a page names, and
+      // no policy directive governs it. This runs before every other script, so nothing can
+      // have kept a constructor, and a page cannot make one. Workers have none.
+      (() => {
+        const lock = (target, name, value) =>
+          Object.defineProperty(target, name, { value, writable: false, configurable: false });
+        for (const name of Object.getOwnPropertyNames(window)) {
+          if (/^(webkit|moz)?RTC/.test(name)) lock(window, name, undefined);
+        }
+
+        // A nested document has constructors of its own, and `frame-src` does not refuse one made
+        // by `srcdoc` or a `javascript:` URL. The host names an unattended run (ASYNC_EXECUTION_SPEC
+        // R-AX-41) in the query. Its frames are removed before they load: the observer runs when
+        // the script that added one ends, and the load is a later task.
+        if (!new URLSearchParams(location.search).has('unattended')) return;
+        // From here on job code can replace every global and method, and add fields to every plain
+        // object through its prototype. So what runs later uses only what is taken now, and an
+        // options object has no prototype.
+        const uncurry = (fn) => Function.prototype.call.bind(fn);
+        const selectIn = uncurry(Document.prototype.querySelectorAll);
+        const selectInRoot = uncurry(DocumentFragment.prototype.querySelectorAll);
+        const lengthOf = uncurry(Object.getOwnPropertyDescriptor(NodeList.prototype, 'length').get);
+        const remove = uncurry(Element.prototype.remove);
+        const Observer = MutationObserver;
+        const Fragment = DocumentFragment;
+        const observe = uncurry(Observer.prototype.observe);
+        const attachShadow = uncurry(Element.prototype.attachShadow);
+        const watch = (root, select) => {
+          const removeFrames = () => {
+            const frames = select(root, 'iframe, frame, fencedframe, object, embed');
+            for (let i = 0; i < lengthOf(frames); i++) remove(frames[i]);
+          };
+          observe(new Observer(removeFrames), root, { __proto__: null, childList: true, subtree: true });
+        };
+        watch(document, selectIn);
+        // Watches a throwaway tree from `depth` calls further down the stack.
+        const rehearse = (depth) => (depth > 0 ? rehearse(depth - 1) : watch(new Fragment(), selectInRoot));
+        // A shadow tree is not in the document's subtree, so each is watched from its start. That
+        // needs every one to come from here: none cloned, and none written as markup.
+        lock(Element.prototype, 'attachShadow', function (init) {
+          // An error while the watch is set up would leave the job a tree with no watch, for one
+          // when it has almost used up the stack. This raises such an error while there is no tree.
+          rehearse(20);
+          const root = attachShadow(this, { __proto__: null, ...init, clonable: false });
+          watch(root, selectInRoot);
+          return root;
+        });
+        // The methods that write markup can make a shadow tree that is not watched, whether or not
+        // they are named unsafe. `innerHTML`, `insertAdjacentHTML` and `DOMParser` cannot. Browsers
+        // keep adding such methods, so look on every interface. A new one with another name still
+        // gets past this script: only running the job in a Worker, which has no DOM, closes that.
+        const writesMarkup = /^(?:set|parse|append|prepend|before|after|replaceWith|stream).*HTML/;
+        for (const type of Object.getOwnPropertyNames(window)) {
+          const { value } = Object.getOwnPropertyDescriptor(window, type);
+          if (typeof value !== 'function') continue;
+          for (const target of [value, value.prototype]) {
+            for (const name of target ? Object.getOwnPropertyNames(target) : []) {
+              if (writesMarkup.test(name)) lock(target, name, undefined);
+            }
+          }
+        }
+        for (const name of ['write', 'writeln']) lock(Document.prototype, name, undefined);
+      })();
+    </script>
     <meta http-equiv="X-UA-Compatible" content="IE=edge" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Sandpack Preview</title>

@@ -23,6 +23,21 @@
  * is not CSP-blockable (`navigate-to` was dropped from CSP3). One-shot,
  * host-observable, carries a short secret. That is the browser-parity floor.
  *
+ * WebRTC is not governed by CSP either: a peer connection sends packets to any host
+ * the page names. The first script of `m3.html` takes the constructors away.
+ * `frame-src 'none'` does not refuse a nested `srcdoc` or `javascript:` document,
+ * which inherits this policy but has constructors of its own; that script removes
+ * nested frames in an unattended run only. That is a script working against a job that shares
+ * its page, not a boundary: reviews have bypassed it more than once, and the next DOM method
+ * that makes a shadow tree may do so again. Running the job in a Worker, which has no DOM,
+ * is the fix.
+ *
+ * Connection hints are NOT guarded, here or by that script. Chrome looks up and connects
+ * to the host of a `<link rel="preconnect">` that a page inserts without consulting any
+ * directive, so data can leave in the host name. This was observed in Chrome launched
+ * directly. Under Playwright's default launch even a page with no policy did not connect,
+ * so a drill there passes without showing anything.
+ *
  * ### The `connect-src 'none'` deviation (the R3-234 architectural finding)
  *
  * `§G1a` and `TRUST_MODES §6` write the M3 policy as `connect-src 'none'`. That
