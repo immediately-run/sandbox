@@ -314,6 +314,44 @@ describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
     expect(await host.text('/f.txt')).toBe('the');
   });
 
+  it.each([
+    ['ends where the cut was', ['NEW TEXT']],
+    ['ends later, and one that ends before the cut', ['A NEW TEXT', 'ab']],
+  ])('keeps the old text whole after a refused write that %s', async (_, texts) => {
+    const file = await appFs().open(path, 'r+');
+    await file.truncate(8);
+    host.before = refuseWrites;
+    for (const text of texts) await expect(file.write(text, 0)).rejects.toMatchObject({ code: 'EIO' });
+    host.before = undefined;
+    await file.sync();
+    await file.chmod(0o600);
+    await file.close();
+    expect(await host.text('/f.txt')).toBe('the good text');
+  });
+
+  it.each<[string, (file: Handle) => Promise<unknown>]>([
+    ['a `chmod`', (file) => file.chmod(0o600)],
+    [
+      'one more refused write',
+      async (file) => {
+        host.before = refuseWrites;
+        await expect(file.write('ab', 0)).rejects.toMatchObject({ code: 'EIO' });
+        host.before = undefined;
+      },
+    ],
+  ])('leaves a file cut after a refused write that ends before the cut, a `sync` and %s', async (_, then) => {
+    const file = await appFs().open(path, 'r+');
+    await file.truncate(8);
+    host.before = refuseWrites;
+    await expect(file.write('ab', 0)).rejects.toMatchObject({ code: 'EIO' });
+    host.before = undefined;
+    await file.sync();
+    expect(await host.text('/f.txt')).toBe('the good');
+    await then(file);
+    await file.close();
+    expect(await host.text('/f.txt')).toBe('the good');
+  });
+
   it('cuts a file again after a refused write', async () => {
     const file = await appFs().open(path, 'w');
     host.before = refuseWrites;

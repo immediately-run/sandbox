@@ -25,7 +25,8 @@ interface OpenFile {
   /** Whether it was cut and the host has stored neither that nor a write since. The host then still
    *  has the old text whole, and keeps it if the next write is refused. */
   cut: boolean;
-  /** Whether a write was refused since that cut. */
+  /** Whether a write since that cut was refused that reached the new end of the file. The host knows
+   *  a refused write by its end, so after a shorter one it stores the cut. */
   refused: boolean;
   /** The writes that the host hasn't answered yet, by where their text ends. A new set each time the
    *  app sets the length, which the older ones no longer change. */
@@ -93,7 +94,7 @@ class OpenFiles {
         // ZenFS sends its size when the file is closed. It must not count text that never arrived.
         // After a cut it has to: the host knows a refused save by that size, and any other would
         // cut the old text.
-        if (file.cut) file.refused = true;
+        if (file.cut) file.refused ||= end >= file.length;
         else setSize(file, lengthOf(file));
       },
     };
