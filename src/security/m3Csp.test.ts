@@ -117,6 +117,10 @@ describe('M3 per-frame CSP (UI_AS_APPS §G1a / R3-234)', () => {
     it('never mentions webrtc, which the default blocks', () => {
       expect(allowlist).not.toMatch(/webrtc/i);
     });
+
+    it('refuses a source it cannot express, instead of leaving it out', () => {
+      expect(() => buildM3ConnectionAllowlist(["'self'", 'wss:'])).toThrow(/no Connection-Allowlist form.*wss:/);
+    });
   });
 
   describe('the bulk-egress channels §G1a names are closed', () => {

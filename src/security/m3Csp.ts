@@ -152,8 +152,8 @@ const toAllowlistItem = (source: string): string | null => {
  * - `webrtc` is not mentioned, because the default blocks it and `webrtc=allow`
  *   reopens the leak.
  */
-export const buildM3ConnectionAllowlist = (): string => {
-  const items = M3_CONNECT_SOURCES.map(toAllowlistItem).filter((item) => item !== null);
+export const buildM3ConnectionAllowlist = (sources: readonly string[] = M3_CONNECT_SOURCES): string => {
+  const items = sources.map(toAllowlistItem).filter((item) => item !== null);
   return `(${items.join(' ')});redirects=allow`;
 };
 
