@@ -1,13 +1,15 @@
 /**
  * @jest-environment jsdom
  *
- * IR-312 — an app's shorter text and its length reach the host in one request.
+ * IR-312 — an app's shorter text and its length reach the host in one request. IR-317 — an app can
+ * also write with a stream.
  *
  * Also after a refused write (IR-321), which leaves ZenFS with a size that the file never had.
  *
  * This boots the real frame, mounts both of its filesystems over real ports, and saves through the
  * `fs` that app code gets. ZenFS decides what is sent. Only the bundler is a stand-in.
  */
+import { WritableStream } from 'stream/web';
 import { MessageChannel, type MessagePort as NodePort } from 'worker_threads';
 import { InMemory, mounts, type FileSystem, type InodeLike } from '@zenfs/core';
 import { attachFS, Port, type PortFS } from '@zenfs/core/backends/port.js';
@@ -25,7 +27,8 @@ jest.mock('../bundler/bundler', () => ({ Bundler: jest.fn(() => mockBundler) }))
 jest.mock('../error-listener', () => ({ listenToRuntimeErrors: jest.fn() }));
 
 type Fs = typeof import('@zenfs/core').fs;
-const appFs = () => (globalThis as unknown as { __sandpackSharedFs: Fs }).__sandpackSharedFs.promises;
+const wholeFs = () => (globalThis as unknown as { __sandpackSharedFs: Fs }).__sandpackSharedFs;
+const appFs = () => wholeFs().promises;
 
 type Handle = Awaited<ReturnType<Fs['promises']['open']>>;
 
@@ -101,6 +104,7 @@ const hosts = { '/app': serve(), '/mnt/abc': serve() };
 beforeAll(async () => {
   // Jest's `EventTarget` is of another realm, so ZenFS doesn't see that it is a class, and calls it.
   Object.assign(Port.options.port, { type: 'object' });
+  Object.assign(globalThis, { WritableStream }); // every browser has it, but jsdom doesn't
   await import('../index');
   fromParent({ type: 'register-frame', id: 1, template: 'react', logLevel: 0 }, hosts['/app'].port);
   await settle();
@@ -425,5 +429,111 @@ describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
       ['T', 0, 3],
     ]);
     await file.close();
+  });
+});
+
+/** Write the chunks one after another, and wait for the end. */
+const stream = (out: NodeJS.WritableStream, ...chunks: string[]) =>
+  new Promise<void>((resolve, reject) => {
+    out.on('finish', () => resolve()).on('error', reject);
+    chunks.forEach((chunk) => out.write(Buffer.from(chunk)));
+    out.end();
+  });
+
+describe.each(['/app', '/mnt/abc'] as const)('a stream to %s', (at) => {
+  const host = hosts[at];
+  const path = `${at}/s.txt`;
+  const text = () => host.text('/s.txt');
+  const toPath = (options?: object) => wholeFs().createWriteStream(path, options as never) as never;
+  const toFile = (file: Awaited<ReturnType<ReturnType<typeof appFs>['open']>>, options?: object) =>
+    file.createWriteStream(options as never) as never;
+
+  beforeEach(async () => {
+    host.before = undefined;
+    await appFs().writeFile(path, 'the good text');
+    host.writes.length = 0;
+  });
+
+  it('leaves exactly the new text of a shorter one', async () => {
+    await stream(toPath(), 'NE', 'W');
+    expect(host.writes).toEqual([
+      ['NE', 0, 2],
+      ['W', 2],
+    ]);
+    expect(await text()).toBe('NEW');
+  });
+
+  it('leaves exactly the new text of a longer one', async () => {
+    await stream(toPath(), 'the better text', ', and more');
+    expect(await text()).toBe('the better text, and more');
+  });
+
+  it('makes a new file, and empties one when nothing is written', async () => {
+    await stream(wholeFs().createWriteStream(`${at}/new-s.txt`) as never, 'new');
+    expect(await host.text('/new-s.txt')).toBe('new');
+    await stream(toPath());
+    expect(await text()).toBe('');
+  });
+
+  it('leaves exactly the new text after `open` with `w` and a close', async () => {
+    const file = await appFs().open(path, 'w');
+    await stream(toFile(file), 'NE', 'W');
+    expect(await text()).toBe('NEW');
+    await file.close();
+    expect(await text()).toBe('NEW');
+  });
+
+  it('changes only its part of the file from a `start`', async () => {
+    const file = await appFs().open(path, 'r+');
+    await stream(toFile(file, { start: 4 }), 'GO', 'OD');
+    await file.close();
+    expect(await text()).toBe('the GOOD text');
+    await stream(toPath({ flags: 'r+', start: 0 }), 'THE');
+    expect(await text()).toBe('THE GOOD text');
+  });
+
+  it('adds to the file with the flag `a`', async () => {
+    await stream(toPath({ flags: 'a' }), ', and', ' more');
+    expect(await text()).toBe('the good text, and more');
+    const file = await appFs().open(path, 'a');
+    await stream(toFile(file), '!');
+    await file.close();
+    expect(await text()).toBe('the good text, and more!');
+  });
+
+  it('keeps the mode of the file', async () => {
+    await appFs().chmod(path, 0o600);
+    const { mode } = await appFs().stat(path);
+    await stream(toPath(), 'NEW');
+    expect((await appFs().stat(path)).mode).toBe(mode);
+    expect(mode & 0o777).toBe(0o600);
+  });
+
+  it.each([1, 2])('reports a refused chunk %i, and closing then sends no length of 0', async (refused) => {
+    const file = await appFs().open(path, 'w');
+    let calls = 0;
+    host.before = (method) => {
+      if (method === 'write' && ++calls === refused) throw refusal();
+    };
+    await expect(stream(toFile(file), 'NE', 'W')).rejects.toThrow('refused');
+    await file.close();
+    expect(await text()).not.toBe('');
+  });
+
+  it('leaves the old text when the first chunk is refused', async () => {
+    host.before = () => {
+      throw refusal();
+    };
+    await expect(stream(toPath(), 'NE', 'W')).rejects.toThrow('refused');
+    expect(await text()).toBe('the good text');
+  });
+
+  it('writes to the open file that it was made for, when two of one path are open', async () => {
+    const [cut, other] = [await appFs().open(path, 'r+'), await appFs().open(path, 'r+')];
+    await cut.truncate(8);
+    await Promise.all([stream(toFile(other, { start: 4 }), 'GOOD'), stream(toFile(cut), 'THE')]);
+    expect(host.writes).toContainEqual(['GOOD', 4]);
+    expect(host.writes).toContainEqual(['THE', 0, 8]);
+    await Promise.all([cut.close(), other.close()]);
   });
 });

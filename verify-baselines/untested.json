@@ -3,9 +3,9 @@
   "files": {
     "src/FileSystem/CachedFS.ts": 4,
     "src/FileSystem/RegistryFS.ts": 24,
-    "src/FileSystem/mountWatchEvents.ts": 3,
-    "src/FileSystem/raceTolerance.ts": 17,
-    "src/FileSystem/readOnlyMounts.ts": 13,
+    "src/FileSystem/mountWatchEvents.ts": 2,
+    "src/FileSystem/raceTolerance.ts": 16,
+    "src/FileSystem/readOnlyMounts.ts": 7,
     "src/bundler/artifacts/artifactStore.ts": 2,
     "src/bundler/bundler.ts": 84,
     "src/bundler/entryPoint.ts": 2,

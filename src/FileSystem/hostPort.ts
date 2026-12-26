@@ -59,8 +59,7 @@ class OpenFiles {
           const cut = file.cut || inode.size < file.size;
           Object.assign(file, { size: inode.size, length: inode.size, cut, refused: false, underway: new Set() });
         }
-        // A later write that sets no date must not be taken for one of this file. A stream would
-        // make such writes, though ZenFS refuses an app's streams today.
+        // A later write that sets no date must not be taken for one of this file.
         queueMicrotask(() => (this.current = undefined));
       },
     });
