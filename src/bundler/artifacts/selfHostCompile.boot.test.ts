@@ -1,17 +1,13 @@
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
-
 import { createBundlerHarness, type BundlerHarness } from '../testHarness/bundlerHarness';
-import { recordedSdkZip, SELFHOST_INDEX_PATH as INDEX_PATH } from '../testHarness/recordedSdkZip';
+import { recordedSdkPins, recordedSdkZip, SELFHOST_INDEX_PATH as INDEX_PATH } from '../testHarness/recordedSdkZip';
 
 // R3-1440 review round 1 (#159, 1-A-3): the vendoring → seeding join through the real
 // `compile()`, not the two halves called by hand (selfHostSeeding.boot.test.ts). Its own
 // file because a compile-ready harness in a file that already booted one stalls the Babel
 // loopback (module-level state the per-file module registry resets).
 
-const FIXTURE_DIR = join(__dirname, 'fixtures', 'selfhost-sdk-0.93.0');
 const ZIP = recordedSdkZip();
-const PIN: Record<string, string> = JSON.parse(readFileSync(join(FIXTURE_DIR, 'host-pin.json'), 'utf8'));
+const PIN = recordedSdkPins();
 const SDK = '/node_modules/@immediately-run/sdk';
 const MODULE_FILES = ['RoutingSpec.js', 'chunk-VHAA22YE.js', 'version.js'];
 const compileOf = (rel: string) =>

@@ -1038,6 +1038,10 @@ export class Bundler {
     reportSeedDiagnostics(seed);
   }
 
+  // Adoption bypasses _transformModule, so these modules have resolved edges
+  // but have not scheduled their dependencies. Follow them only when reached.
+  private readonly adoptedModules = new WeakSet<Module>();
+
   /**
    * Replace already-registered-but-uncompiled modules with their seeded artifacts.
    *
@@ -1061,6 +1065,7 @@ export class Bundler {
       const seeded = new Module(path, hit.content, true, this);
       this.modules.set(path, seeded);
       await Promise.all(hit.deps.map((dep) => seeded.addDependency(dep)));
+      this.adoptedModules.add(seeded);
     }
   }
 
@@ -1180,6 +1185,11 @@ export class Bundler {
     for (const dep of asset.dependencies) {
       if (!moduleIds.has(dep)) {
         try {
+          // A cached SDK module can import an npm file (React, core-js) that
+          // only exists on disk. Use the normal queue and integrity checks.
+          if (this.adoptedModules.has(asset) && !this.modules.get(dep)?.isCompiled) {
+            await this.transformModule(dep);
+          }
           await this.moduleFinishedPromise(dep, moduleIds);
         } catch (err) {
           logger.debug(`Failed awaiting transpilation ${dep} required by ${id}`);

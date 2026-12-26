@@ -122,6 +122,36 @@ describe('ModuleRegistry.fetchManifest with a lockset', () => {
     expect(mockedFetchManifest).not.toHaveBeenCalled();
   });
 
+  it.each(['the lockset', 'the live answer'])(
+    'IR-150: drops an entry that is not a package name from %s',
+    async (source) => {
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      const names = [
+        ...['react/cjs', '@babel/runtime/helpers', 'react/', '../react', '', '..', '@babel/..'],
+        ...['node_modules', '@immediately-run/node_modules', '__csb_runtimes', '_x', '.x'],
+      ];
+      const hostile = [...names, '@immediately-run/sdk'].map((n) => ({ n, v: '1.0.0', d: 1 }));
+      const resolved = [
+        ...RESOLVED,
+        ...['@babel/runtime', '@immediately-run/mdx-plugins', 'JSONStream', 'lodash._root', '@node_modules/x'].map(
+          (n) => ({ n, v: '7.0.0', d: 1 }),
+        ),
+      ];
+      const r = registry();
+      if (source === 'the lockset') {
+        await r.fetchManifest({ ...DEPS }, true, lockset({ resolved: [...hostile, ...resolved] }));
+        expect(mockedFetchManifest).not.toHaveBeenCalled();
+      } else {
+        mockedFetchManifest.mockResolvedValue([...hostile, ...resolved]);
+        await r.fetchManifest({ ...DEPS });
+      }
+      expect(r.manifest).toEqual(resolved);
+      // Not for the SDK: a package that depends on it brings that entry.
+      expect(warn.mock.calls.map(([message]) => /entry "(.*)"/.exec(message)?.[1])).toEqual(names);
+      warn.mockRestore();
+    },
+  );
+
   it('matches against the post-filter DepMap (build deps stripped)', async () => {
     const r = registry();
     // vite is a build dep: filtered out before comparison, so the lockset
