@@ -36,8 +36,7 @@ class CutFiles {
         if (file.size < size) this.cuts.set(file, Symbol('cut'));
         size = file.size;
         this.current = file;
-        // A later write that sets no date must not be taken for one of this file. A stream would
-        // make such writes, though ZenFS refuses an app's streams today.
+        // A later write that sets no date must not be taken for one of this file.
         queueMicrotask(() => (this.current = undefined));
       },
     });

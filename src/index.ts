@@ -14,6 +14,7 @@ import { errorMessage } from './errors/util';
 import { openHostPort } from './FileSystem/hostPort';
 import { withReadOnlyMounts } from './FileSystem/readOnlyMounts';
 import { withRaceTolerance } from './FileSystem/raceTolerance';
+import { withWriteStreams } from './FileSystem/writeStreams';
 import { mountWatchRelay, withMountWatchRelay } from './FileSystem/mountWatchEvents';
 import { FormFactorService } from './formFactor/FormFactorService';
 import { REQUEST_FORM_FACTOR_MESSAGE } from './formFactor/formFactorState';
@@ -266,13 +267,17 @@ class SandpackInstance {
     // concurrent creates of the same new file, or creates racing their parent's
     // mkdir. The EROFS guard rejects before anything is retried, so a
     // read-only violation never loops through a retry.
+    //
+    // IR-317: between them, an app's write streams write through their open file (`writeStreams.ts`).
     (globalThis as any).__sandpackSharedFs = withMountWatchRelay(
       withReadOnlyMounts(
-        withRaceTolerance(
-          bindContext({
-            root: '/',
-            pwd: APP_ROOT,
-          }).fs,
+        withWriteStreams(
+          withRaceTolerance(
+            bindContext({
+              root: '/',
+              pwd: APP_ROOT,
+            }).fs,
+          ),
         ),
         ['/node_modules', '/transpiled'],
       ),
