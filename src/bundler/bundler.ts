@@ -52,6 +52,7 @@ import { collectLocalEntrySideEffects } from './sideEffectImports';
 import { classifyDeclaredEntry } from './entryPoint';
 import { Module } from './module/Module';
 import { CRYPTO_MODULE_CODE, NODE_SHIMMED_BUILTIN_NAMES, UNSUPPORTED_BUILTIN_MODULE_CODE } from './shims';
+import { isUnavailableAsset } from './transforms/asset/unavailable';
 import { Preset } from './presets/Preset';
 import { getPreset } from './presets/registry';
 import { emitPerfMarker } from './perfMarkers';
@@ -903,6 +904,15 @@ export class Bundler {
     }
   }
 
+  /** The text of a module. An asset this reader can't have has none: the asset transformer reads the
+   *  bytes itself, and decides there what the import gives. */
+  private readModuleSource(path: string): Promise<string> {
+    return this.fs.readFileAsync(path).catch((cause) => {
+      if (isUnavailableAsset(path, cause)) return '';
+      throw cause;
+    });
+  }
+
   private async _transformModule(path: string): Promise<Module> {
     let module = this.modules.get(path);
     if (module) {
@@ -912,7 +922,7 @@ export class Bundler {
         // compilation got reset, we re-read the source to ensure it's the latest version.
         // reset happens mostly when we receive changes from the editor, so this ensures we actually output the changes...
         try {
-          module.source = await this.fs.readFileAsync(path);
+          module.source = await this.readModuleSource(path);
         } catch (cause) {
           throw new BundlerError(
             `Failed to re-read source for "${path}" — its source could not be read ` +
@@ -948,7 +958,7 @@ export class Bundler {
       // "has not been transpiled" thrown much later at require()/evaluate time.
       let content: string;
       try {
-        content = await this.fs.readFileAsync(path);
+        content = await this.readModuleSource(path);
       } catch (cause) {
         throw new BundlerError(
           `Failed to load source for "${path}" — its source could not be read, so it ` +
