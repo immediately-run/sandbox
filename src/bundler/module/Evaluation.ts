@@ -27,29 +27,25 @@ class EvaluationContext {
 
   async getModuleEvaluationContext(moduleName: string): Promise<EvaluationContext> {
     const resolvedModuleName = await this.resolve(moduleName);
-    let moduleToEvaluate = this.evaluation.module.bundler.modules.get(resolvedModuleName);
-    if (moduleToEvaluate && moduleToEvaluate.isCompiled) {
-      return moduleToEvaluate.evaluation!.context;
-    }
-    await this.evaluation.module.addDependency(resolvedModuleName);
-    moduleToEvaluate = await this.evaluation.module.bundler.transformModule(resolvedModuleName);
-    // @ts-ignore
-    const allDependencies = [...moduleToEvaluate.dependencyMap.values()];
-    // wait for all deps to be compiled before evaluating the module to ensure correct execution
-    await this.evaluation.module.bundler.transformationQueue.onIdle();
-    await Promise.all(
-      allDependencies
-        .map((moduleName) => this.evaluation.module.bundler.modules.get(moduleName))
-        .filter((mod) => mod && !mod.isCompiled)
-        .map((mod) =>
-          this.evaluation.module.bundler.transformationQueue.getItem(mod!.filepath)?.then((mod) => mod.evaluate()),
-        ),
-    );
+    const { bundler } = this.evaluation.module;
+    // Keep the reverse edge for hot reload. A dynamic page is its own entry:
+    // a broken one must not become a prerequisite of every page importing its loader.
+    bundler.addInitiator(resolvedModuleName, this.id);
+    // An adopted module has compiled text before its first evaluation.
+    const cached = bundler.modules.get(resolvedModuleName);
+    if (cached?.isCompiled && cached.evaluation) return cached.evaluation.context;
+    const moduleToEvaluate = await bundler.compileModuleGraph(resolvedModuleName);
     return moduleToEvaluate.evaluate().context;
   }
 
   async resolve(moduleName: string): Promise<string> {
-    return await this.evaluation.module.bundler.resolveAsync(moduleName, this.evaluation.module.filepath);
+    const { bundler, filepath } = this.evaluation.module;
+    try {
+      return await bundler.resolveAsync(moduleName, filepath);
+    } finally {
+      // Resolution itself can read a pinned file. A refused stat looks like a missing module.
+      bundler.moduleRegistry.assertIntegrity();
+    }
   }
 }
 
