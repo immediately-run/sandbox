@@ -1,5 +1,4 @@
-import { bindContext, configure, fs, mount, resolveMountConfig, umount } from '@zenfs/core';
-import { Port } from '@zenfs/core/backends/port.js';
+import { bindContext, configure, fs, mount, umount } from '@zenfs/core';
 
 import { AuthService } from './auth/AuthService';
 import { REQUEST_AUTH_STATE_MESSAGE } from './auth/authState';
@@ -12,6 +11,7 @@ import { ErrorRecord, listenToRuntimeErrors } from './error-listener';
 import { CompilationError } from './errors/CompilationError';
 import { EvaluationError } from './errors/positionFromStack';
 import { errorMessage } from './errors/util';
+import { openHostPort } from './FileSystem/hostPort';
 import { withReadOnlyMounts } from './FileSystem/readOnlyMounts';
 import { withRaceTolerance } from './FileSystem/raceTolerance';
 import { mountWatchRelay, withMountWatchRelay } from './FileSystem/mountWatchEvents';
@@ -112,7 +112,7 @@ class SandpackInstance {
   private filesChanged = new FilesChangedAnnouncer(logger.error);
   // The repo's Port-backed fs (mounted at /app); kept so it can also be
   // dual-mounted at its canonical /mnt/{hash} address (§11.2, handleRepoMount).
-  private repoPortFs?: Awaited<ReturnType<typeof resolveMountConfig>>;
+  private repoPortFs?: Awaited<ReturnType<typeof openHostPort>>;
   private template!: string;
   private lastHeight: number = 0;
   private resizePollingTimer: NodeJS.Timer | undefined;
@@ -214,10 +214,6 @@ class SandpackInstance {
     // Likewise ask the parent to (re-)announce any mounts that already exist.
     this.messageBus.sendMessage(REQUEST_MOUNTS_MESSAGE);
 
-    // The zenfs `Port` backend accepts any WebMessagePort-shaped object; the
-    // DOM `MessagePort` satisfies this structurally even though TS's union
-    // also includes `WebSocket`.
-
     await configure({
       onlySyncOnClose: true,
       disableAccessChecks: true,
@@ -232,19 +228,7 @@ class SandpackInstance {
         output: console.debug,
       },
     });
-    // Generous RPC timeout: each `fs.*` call here is an RPC round-trip to the
-    // parent, served on the parent's main thread. During rapid edits the parent
-    // is busy (React re-renders, editor work), so a tight timeout makes reads
-    // spuriously time out — and the late response then throws "Invalid RPC id"
-    // (a timed-out request is removed before its response arrives), breaking the
-    // preview. 30s is a safety net for genuinely lost messages, not normal load.
-    const portfs = await resolveMountConfig({
-      backend: Port,
-      port: fsPort as any,
-      disableAsyncCache: true,
-      timeout: 30000,
-    });
-    portfs.attributes.set('no_atime', true);
+    const portfs = await openHostPort(fsPort);
     await materializeMountPoint(APP_ROOT);
     mount(APP_ROOT, portfs);
     // Keep the repo fs object so we can ADDITIONALLY dual-mount it at its uniform
@@ -545,16 +529,7 @@ class SandpackInstance {
     // healthy dispatched boot teaches readers to ignore the word. Every other failure
     // still throws out to the caller's `.catch(logger.error)`.
     const outcome = await applyMountAdd(mountDescriptor.path, {
-      resolve: async () => {
-        const mountfs = await resolveMountConfig({
-          backend: Port,
-          port: port as any,
-          disableAsyncCache: true,
-          timeout: 30000,
-        });
-        mountfs.attributes.set('no_atime', true);
-        return mountfs;
-      },
+      resolve: () => openHostPort(port),
       umount,
       materialize: materializeMountPoint,
       mount,
