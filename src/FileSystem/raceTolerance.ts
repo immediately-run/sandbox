@@ -152,9 +152,7 @@ const RETRY_METHODS = new Set(['writeFile', 'appendFile', 'open']);
 
 /**
  * Wrap the bound `fs` object handed to app code. `boundFs` is the
- * `bindContext({...}).fs` object; `readOnlyMounts.withReadOnlyMounts` wraps
- * this from OUTSIDE, so an EROFS rejection never reaches — or loops through —
- * this layer.
+ * `bindContext({...}).fs` object.
  */
 export function withRaceTolerance<T extends object>(boundFs: T): T {
   return wrapBoundFs(boundFs, wrapPromisesRaceTolerance, (prop, fn, target, receiver, promisesForTarget) => {

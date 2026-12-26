@@ -356,12 +356,3 @@ describe.each(['/app', '/mnt/abc'] as const)('a stream to %s', (at) => {
     await Promise.all([cut.close(), other.close()]);
   });
 });
-
-it('refuses a stream to a file that an app may only read', () => {
-  // The guard has to be around the streams, which open their file themselves.
-  const open = () =>
-    void wholeFs()
-      .createWriteStream('/node_modules/x.js')
-      .on('error', () => undefined);
-  expect(open).toThrow(expect.objectContaining({ code: 'EROFS' }) as Error);
-});

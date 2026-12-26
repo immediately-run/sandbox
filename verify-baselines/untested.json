@@ -5,7 +5,6 @@
     "src/FileSystem/RegistryFS.ts": 24,
     "src/FileSystem/mountWatchEvents.ts": 2,
     "src/FileSystem/raceTolerance.ts": 16,
-    "src/FileSystem/readOnlyMounts.ts": 2,
     "src/bundler/artifacts/artifactStore.ts": 2,
     "src/bundler/bundler.ts": 84,
     "src/bundler/entryPoint.ts": 2,
