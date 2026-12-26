@@ -277,7 +277,7 @@ it('loads declared dependencies on demand at their published range, sharing conc
 });
 
 it('concurrent immutable package reads never copy files up solely to update atime', async () => {
-  const cow = h.bundler.fs.readOnlyMounts['mounted'].get('/node_modules') as unknown as {
+  const cow = h.bundler.fs.readOnlyMounts['mounted'].get('/node_modules')!.fs as unknown as {
     writable: { exists(path: string): Promise<boolean> };
   };
   // This path has not been opened by the resolver or compiler above.

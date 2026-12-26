@@ -4,7 +4,16 @@
  */
 import { ReadableStream, WritableStream } from 'stream/web';
 import { pathToFileURL } from 'url';
-import { bindContext, configure, CopyOnWrite, fs as zenFs, InMemory, resolveMountConfig, umount } from '@zenfs/core';
+import {
+  bindContext,
+  configure,
+  CopyOnWrite,
+  type FileSystem,
+  fs as zenFs,
+  InMemory,
+  resolveMountConfig,
+  umount,
+} from '@zenfs/core';
 
 import { withRaceTolerance } from './raceTolerance';
 import { ReadOnlyMounts } from './readOnlyMounts';
@@ -19,13 +28,14 @@ const FILE = '/node_modules/x.js';
 const TEXT = 'the text of the bundler';
 let app: Fs;
 let mounts: ReadOnlyMounts;
+let packages: FileSystem;
 
 beforeEach(async () => {
   await configure({ mounts: { '/': InMemory, '/app': InMemory } });
   await zenFs.promises.writeFile('/s.txt', 'the text of the app');
 
   mounts = new ReadOnlyMounts();
-  const packages = await resolveMountConfig({ backend: InMemory });
+  packages = await resolveMountConfig({ backend: InMemory });
   mounts.mount(
     '/node_modules',
     await resolveMountConfig({ backend: CopyOnWrite, readable: packages, writable: InMemory }),
@@ -33,6 +43,7 @@ beforeEach(async () => {
   mounts.mount('/transpiled', await resolveMountConfig({ backend: InMemory }));
   // One file that is only in the readable half, and one that the bundler wrote.
   await packages.createFile('/package.js', { mode: 0o644, uid: 0, gid: 0 });
+  for (const folder of ['/lib', '/lib/deep']) await packages.mkdir(folder, { mode: 0o755, uid: 0, gid: 0 });
   await mounts.behind(FILE)!.writeFile(TEXT);
   await mounts.behind('/node_modules/folder')!.mkdir();
   await mounts.behind('/transpiled/y.js')!.writeFile(TEXT);
@@ -247,6 +258,7 @@ it('an app can read the folders, and copy and link out of them', async () => {
   const chunks: Buffer[] = [];
   for await (const chunk of app.createReadStream(FILE)) chunks.push(chunk as Buffer);
   expect(Buffer.concat(chunks).toString()).toBe(TEXT);
+  expect(app.statfsSync('/node_modules').type).toBe(zenFs.statfsSync('/node_modules').type);
   expect(contents()).toEqual(before);
 });
 
@@ -264,10 +276,31 @@ describe('the bundler', () => {
     expect(await app.promises.readdir(`${folder}/@scope/lib`)).toEqual(['deep']);
   });
 
-  it('writes many files of the same new folders at once', async () => {
-    const paths = Array.from({ length: 50 }, (_, i) => `/node_modules/@many/lib-${i % 5}/deep/${i}.js`);
+  it.each([
+    ['new folders', '@many/lib'],
+    ['a folder that only the packages have', 'lib'],
+  ])('writes many files of %s at once', async (_, name) => {
+    const paths = Array.from({ length: 50 }, (_unused, i) => `/node_modules/${name}/deep/${i}.js`);
     await Promise.all(paths.map((path) => mounts.behind(path)!.writeFile(path)));
     expect(await Promise.all(paths.map(read))).toEqual(paths);
+    // A file can be read by its path and still be missing in the folder.
+    const listed = (await app.promises.readdir('/node_modules', { recursive: true })).map((p) => `/node_modules/${p}`);
+    expect(paths.filter((path) => !listed.includes(path))).toEqual([]);
+  });
+
+  it('replaces a file of the packages without reading it', async () => {
+    const read = jest.spyOn(packages, 'read');
+    await mounts.behind('/node_modules/package.js')!.writeFile('patched');
+    expect(read).not.toHaveBeenCalled();
+    expect(await app.promises.readFile('/node_modules/package.js', 'utf8')).toBe('patched');
+  });
+
+  it('gets the error when a file is in the place of a folder', async () => {
+    await expect(mounts.behind(`${FILE}/deep`)!.mkdir()).rejects.toThrow();
+    await expect(mounts.behind(`${FILE}/deep/index.js`)!.writeFile('text')).rejects.toThrow();
+    expect(await read(FILE)).toBe(TEXT);
+    await mounts.behind('/node_modules/after.js')!.writeFile('the next write works');
+    expect(await read('/node_modules/after.js')).toBe('the next write works');
   });
 
   it('writes to the innermost of its folders, and to no other', async () => {

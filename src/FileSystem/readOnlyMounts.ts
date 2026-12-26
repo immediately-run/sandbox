@@ -62,13 +62,19 @@ class ReadOnlyView extends Readonly(FileSystem) {
 
 const OWNER = { uid: 0, gid: 0 };
 
+interface Mounted {
+  readonly fs: FileSystem;
+  /** Settles when the changes that were asked for so far are done. It never rejects. */
+  done: Promise<unknown>;
+}
+
 export class ReadOnlyMounts {
-  private readonly mounted = new Map<string, FileSystem>();
+  private readonly mounted = new Map<string, Mounted>();
 
   /** Mount `fs` so that only this object can change what is in it. */
   mount(mountPoint: string, fs: FileSystem): void {
     mount(mountPoint, new ReadOnlyView(fs));
-    this.mounted.set(mountPoint, fs);
+    this.mounted.set(mountPoint, { fs, done: Promise.resolve() });
   }
 
   umount(mountPoint: string): void {
@@ -76,52 +82,62 @@ export class ReadOnlyMounts {
     this.mounted.delete(mountPoint);
   }
 
-  /** The filesystem behind the view that `path` is in, or `undefined` if it is in none. */
-  behind(path: string): WritableFolder | undefined {
+  /** The path behind the view that `path` is in, or `undefined` if it is in none. */
+  behind(path: string): WritablePath | undefined {
     const full = resolve('/', path);
     const [mountPoint] = [...this.mounted.keys()]
       .filter((point) => full === point || full.startsWith(`${point}/`))
       .sort((a, b) => b.length - a.length);
     if (mountPoint === undefined) return undefined;
-    return new WritableFolder(this.mounted.get(mountPoint)!, full.slice(mountPoint.length) || '/');
+    return new WritablePath(this.mounted.get(mountPoint)!, full.slice(mountPoint.length) || '/');
   }
 }
 
 /** One path in a filesystem that isn't mounted, so ZenFS's `fs` can't reach it. */
-class WritableFolder {
-  constructor(private readonly fs: FileSystem, private readonly path: string) {}
+class WritablePath {
+  constructor(private readonly mounted: Mounted, private readonly path: string) {}
 
-  async writeFile(text: string): Promise<void> {
-    const { fs, path } = this;
+  writeFile(text: string): Promise<void> {
+    const { path } = this;
     const data = new TextEncoder().encode(text);
-    await this.mkdir(dirname(path));
-    await this.create(path, () => fs.createFile(path, { mode: 0o644, ...OWNER }));
-    await fs.write(path, data, 0);
-    const now = Date.now();
-    await fs.touch(path, { size: data.byteLength, mtimeMs: now, ctimeMs: now });
+    return this.inTurn(async (fs) => {
+      await mkdirs(fs, dirname(path));
+      // Not only if the file isn't there: this keeps the copy-on-write filesystem from fetching the
+      // text that is about to be replaced.
+      await unlessItExists(fs.createFile(path, { mode: 0o644, ...OWNER }));
+      await fs.write(path, data, 0);
+      const now = Date.now();
+      await fs.touch(path, { size: data.byteLength, mtimeMs: now, ctimeMs: now });
+    });
   }
 
   /** Make this folder and those above it, unless they exist. */
-  async mkdir(path = this.path): Promise<void> {
-    if (await this.fs.exists(path)) return;
-    await this.mkdir(dirname(path));
-    await this.create(path, () => this.fs.mkdir(path, { mode: 0o755, ...OWNER }));
-  }
-
-  /**
-   * The copy-on-write filesystem makes the folders above `path` too. If another write is making one
-   * of them at the same time, it fails with `EEXIST` and `path` isn't there yet. So it is tried
-   * again, at most once for each folder above.
-   */
-  private async create(path: string, make: () => Promise<unknown>): Promise<void> {
-    for (let left = path.split('/').length; left > 0 && !(await this.fs.exists(path)); left--) {
-      await make().catch((error: { code?: string }) => {
-        if (error.code !== 'EEXIST') throw error;
-      });
-    }
+  mkdir(): Promise<void> {
+    return this.inTurn((fs) => mkdirs(fs, this.path));
   }
 
   unlink(): Promise<void> {
-    return this.fs.unlink(this.path);
+    return this.inTurn((fs) => fs.unlink(this.path));
+  }
+
+  /**
+   * The bundler asks for many changes at once, and ZenFS isn't safe for that. Of two files that are
+   * made in one folder at the same time, the folder lists only one. So each waits for those before.
+   */
+  private inTurn(change: (fs: FileSystem) => Promise<void>): Promise<void> {
+    const result = this.mounted.done.then(() => change(this.mounted.fs));
+    this.mounted.done = result.catch(() => undefined);
+    return result;
   }
 }
+
+async function mkdirs(fs: FileSystem, path: string): Promise<void> {
+  if (await fs.exists(path)) return;
+  await mkdirs(fs, dirname(path));
+  await fs.mkdir(path, { mode: 0o755, ...OWNER });
+}
+
+const unlessItExists = (creation: Promise<unknown>) =>
+  creation.catch((error: { code?: string }) => {
+    if (error.code !== 'EEXIST') throw error;
+  });
