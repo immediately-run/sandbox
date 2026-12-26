@@ -2,6 +2,7 @@ import { gzipSync } from 'node:zlib';
 
 import { PLATFORM_PACKAGES, PLATFORM_TARBALL_KEY } from '@immediately-run/transpiler';
 
+import type { RegistryFileFetcher } from '../../FileSystem/RegistryFS';
 import { sha384Bytes } from '../../utils/sri';
 import type { PinnedFetcher } from '../module-registry/pinnedPackage';
 import { npmTarballUrl, unpkgFileUrl } from '../moduleOrigins';
@@ -106,15 +107,20 @@ export const oneByteChanged = (bytes: Uint8Array): Uint8Array => {
 export const pinnedAppResult = (): unknown => (globalThis as Record<string, unknown>).__pinned;
 
 /**
- * A bundler whose host sent the hashes of {@link PLATFORM_FILES}, over an app that declares no
- * dependency: react and react-dom are the SDK's peers. One per test file, like the harness.
+ * A bundler whose host sent the hashes of {@link PLATFORM_FILES}, over an app that declares only
+ * `app.dependencies`: react and react-dom are the SDK's peers. `app.main` runs before the rest of
+ * the app's entry. One per test file, like the harness.
  */
-export async function createPinnedHarness(npm: PinnedFixture): Promise<BundlerHarness> {
+export async function createPinnedHarness(
+  npm: PinnedFixture,
+  app: { dependencies?: Record<string, string>; main?: string; registryFetcher?: RegistryFileFetcher } = {},
+): Promise<BundlerHarness> {
   const h = await createBundlerHarness(
     {
-      'package.json': JSON.stringify({ name: 'pinned', main: 'src/main' }),
+      'package.json': JSON.stringify({ name: 'pinned', main: 'src/main', dependencies: app.dependencies }),
       'index.html': '<!doctype html><div id="root"></div>',
       'src/main.ts':
+        (app.main ?? '') +
         "import { reactVersion } from 'react-error-boundary';\n" +
         "import * as dom from 'react-dom';\n" +
         "import { extra } from 'react/extra.js';\n" +
@@ -122,7 +128,7 @@ export async function createPinnedHarness(npm: PinnedFixture): Promise<BundlerHa
         '(globalThis as Record<string, unknown>).__pinned = { reactVersion, scheduled, extra };\n' +
         'export default 1;\n',
     },
-    { forCompile: true },
+    { forCompile: true, registryFetcher: app.registryFetcher },
   );
   await h.bundler.fs.writeFile('/node_modules/@immediately-run/sdk/package.json', SELF_HOSTED_SDK_PACKAGE_JSON);
   h.bundler.moduleRegistry.setPinnedFetcher(npm.fetcher);

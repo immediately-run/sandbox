@@ -98,6 +98,14 @@ describe('ModuleRegistry esm.sh fallback (transpile-through)', () => {
     expect(index.c).not.toMatch(/esm\.sh\/.*sdk/i);
   });
 
+  it('externalizes a mounted Git library, which the manifest does not list (IR-299)', async () => {
+    const fetcher = jest.fn<Promise<string>, [string]>().mockResolvedValue('export default 1;');
+    const r = registry(fetcher);
+    await r.fetchManifest({ 'uses-lib': '^1.0.0' }, true, undefined, undefined, new Set(['@scope/lib']));
+    await r.preloadModules();
+    expect(fetcher.mock.calls[0][0]).toMatch(/external=[^&]*@scope\/lib/);
+  });
+
   it("with the fallback disabled, a dropped package records the resolution guard's error for its import (R3-1383)", async () => {
     const r = registry(null);
     await expect(r.fetchManifest({ 'lucide-react': '^1.21.0', react: '^19.2.5' })).resolves.toBeUndefined();

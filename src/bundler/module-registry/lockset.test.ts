@@ -263,6 +263,18 @@ describe("R3-844 — a git-library consumer's lockset applies (echo parity)", ()
     expect(r.manifest).toEqual(RESOLVED);
   });
 
+  it("an entry that an npm package's dependency brought goes only if the library is mounted (IR-299)", async () => {
+    const transitive = { n: GIT_NAME, v: '0.3.0', d: 1 };
+    const ls = lockset({ dependencies: { ...cliEcho }, resolved: [...RESOLVED, transitive] });
+    const manifestWith = async (mounted: string[]) => {
+      const r = registry();
+      await r.fetchManifest({ ...strippedInput }, true, ls as never, ctx, new Set(mounted));
+      return r.manifest;
+    };
+    expect(await manifestWith([])).toEqual([...RESOLVED, transitive]);
+    expect(await manifestWith([GIT_NAME])).toEqual(RESOLVED);
+  });
+
   it('a git-pinned AUGMENTED name is kept in the manifest — the runtime still requests it (round-1 blocking)', async () => {
     // An app git-pins core-js (a fork). Augmentation overwrites the value on
     // BOTH sides (echo and runtime input get PLATFORM_CORE_JS_VERSION), so the echo matches and
@@ -278,9 +290,10 @@ describe("R3-844 — a git-library consumer's lockset applies (echo parity)", ()
     const forkInput = Object.fromEntries(
       Object.entries(forkCtx.echoMap).filter(([n]) => !forkCtx.gitNames.has(n) || n === 'core-js'),
     );
-    const r = registry();
+    // Without the esm.sh fallback, which would put a dropped name back.
+    const r = new ModuleRegistry({} as Bundler, null);
     const ls = lockset({ dependencies: { ...forkCtx.echoMap } });
-    await r.fetchManifest({ ...forkInput }, true, ls as never, forkCtx);
+    await r.fetchManifest({ ...forkInput }, true, ls as never, forkCtx, new Set(['core-js']));
     expect(mockedFetchManifest).not.toHaveBeenCalled();
     expect(r.manifest.map((d) => d.n)).toContain('core-js');
   });
