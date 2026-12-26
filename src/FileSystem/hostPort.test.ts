@@ -11,6 +11,8 @@ import { WritableStream } from 'stream/web';
 import { MessageChannel, type MessagePort as NodePort } from 'worker_threads';
 import { InMemory, mounts, type FileSystem } from '@zenfs/core';
 import { attachFS, Port } from '@zenfs/core/backends/port.js';
+import { withErrno } from 'kerium';
+import { isUnavailableAsset } from '../bundler/transforms/asset/unavailable';
 
 const mockBundler = {
   setupModuleMounts: jest.fn(async () => undefined),
@@ -38,6 +40,7 @@ const fromParent = (data: Record<string, unknown>, port: NodePort) =>
 function serve() {
   const { port1, port2 } = new MessageChannel();
   const store = InMemory.create({ label: 'host' }) as FileSystem;
+  const read = store.read.bind(store);
   const write = store.write.bind(store);
   const touch = store.touch.bind(store);
   const host = {
@@ -46,9 +49,11 @@ function serve() {
     writes: [] as unknown[][],
     /** Called before each request is carried out. It may refuse it. */
     before: undefined as ((method: 'write' | 'touch') => void | Promise<void>) | undefined,
+    /** Called before each read. It may refuse it. */
+    beforeRead: undefined as (() => void) | undefined,
     text: async (path: string) => {
       const data = new Uint8Array((await store.stat(path)).size);
-      await store.read(path, data, 0, data.length);
+      await read(path, data, 0, data.length);
       return Buffer.from(data).toString();
     },
     append: async (path: string, text: string) => {
@@ -59,6 +64,10 @@ function serve() {
     close: () => port1.close(),
   };
   Object.assign(store, {
+    read: async (...args: Parameters<FileSystem['read']>) => {
+      host.beforeRead?.();
+      await read(...args);
+    },
     write: async (path: string, data: Uint8Array, offset: number, ...rest: number[]) => {
       host.writes.push([Buffer.from(data).toString(), offset, ...rest]);
       await host.before?.('write');
@@ -90,6 +99,24 @@ beforeAll(async () => {
   await settle();
 });
 afterAll(() => Object.values(hosts).forEach((host) => host.close()));
+
+it('an unavailable asset is still told from other failed reads after the way from the host', async () => {
+  const host = hosts['/app'];
+  await appFs().writeFile('/app/logo.png', 'png-bytes');
+  const failure = (code: 'ENOMEDIUM' | 'EIO') => {
+    host.beforeRead = () => {
+      throw withErrno(code, 'signed-out reader');
+    };
+    return appFs()
+      .readFile('/app/logo.png')
+      .catch((error: unknown) => error);
+  };
+  const unavailable = await failure('ENOMEDIUM');
+  expect(isUnavailableAsset('/app/logo.png', unavailable)).toBe(true);
+  expect(String(unavailable)).toContain('signed-out reader');
+  expect(isUnavailableAsset('/app/logo.png', await failure('EIO'))).toBe(false);
+  host.beforeRead = undefined;
+});
 
 describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
   const host = hosts[at];

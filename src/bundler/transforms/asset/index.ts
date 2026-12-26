@@ -2,6 +2,7 @@ import { Bundler } from '../../bundler';
 import { ModuleNotFoundError } from '../../../errors/ModuleNotFound';
 import { ITranspilationContext, ITranspilationResult, Transformer } from '../Transformer';
 import { assetMimeType } from './mime';
+import { isUnavailableAsset } from './unavailable';
 
 export { ASSET_EXTENSIONS } from './mime';
 
@@ -14,6 +15,12 @@ const bytesToBase64 = (bytes: Uint8Array): string => {
   }
   return btoa(binary);
 };
+
+/** The module of an asset: it exports the bytes as a data URL. */
+const assetModule = (mime: string, bytes: Uint8Array): ITranspilationResult => ({
+  code: `module.exports = ${JSON.stringify(`data:${mime};base64,${bytesToBase64(bytes)}`)};`,
+  dependencies: new Set(),
+});
 
 /**
  * Turns imported binary assets (images, WebAssembly) into JS modules that export
@@ -68,6 +75,16 @@ export class AssetTransformer extends Transformer {
       // never asserted as absence.
       const code = (cause as { code?: unknown }).code;
       const importer = this.bundler.initiators.get(filepath)?.values().next().value as string | undefined;
+      // The one read failure that doesn't stop the app. The import is right and the file is listed,
+      // so R3-899's rule against a stand-in for a wrong import doesn't apply. The URL has no bytes:
+      // an image shows as broken, and a `.wasm` fails where it is used.
+      if (isUnavailableAsset(filepath, cause)) {
+        console.warn(
+          `[bundler] asset ${filepath} (imported by ${importer ?? 'an unknown module'}) is unavailable, ` +
+            `so the import gives an empty URL: ${(cause as Error).message}`,
+        );
+        return assetModule(mime, new Uint8Array());
+      }
       // "Cannot find module" is a claim about ABSENCE — make it only for ENOENT.
       // Any other failure (a rate-limited or permission-denied blob read) keeps
       // its own mechanism in the thrown message too, so the stage never
@@ -86,11 +103,6 @@ export class AssetTransformer extends Transformer {
       throw new ModuleNotFoundError(filepath, importer ?? '(unknown importer)');
     }
     const bytes = contents instanceof Uint8Array ? contents : new Uint8Array(contents as ArrayBuffer);
-    const dataUrl = `data:${mime};base64,${bytesToBase64(bytes)}`;
-
-    return {
-      code: `module.exports = ${JSON.stringify(dataUrl)};`,
-      dependencies: new Set(),
-    };
+    return assetModule(mime, bytes);
   }
 }
