@@ -12,7 +12,6 @@ import { CompilationError } from './errors/CompilationError';
 import { EvaluationError } from './errors/positionFromStack';
 import { errorMessage } from './errors/util';
 import { openHostPort } from './FileSystem/hostPort';
-import { withReadOnlyMounts } from './FileSystem/readOnlyMounts';
 import { withRaceTolerance } from './FileSystem/raceTolerance';
 import { withWriteStreams } from './FileSystem/writeStreams';
 import { mountWatchRelay, withMountWatchRelay } from './FileSystem/mountWatchEvents';
@@ -253,11 +252,9 @@ class SandpackInstance {
     // goes to the parent over the Port — which the parent observes at its
     // `attachFS` hook and reflects in the editor. Async APIs only: the Port
     // bridge is request/response and can't service synchronous fs calls.
-    // App-facing hardening (R3-48 G0-3 + G0-4): the bundler-owned mounts
-    // `/node_modules` and `/transpiled` are now reachable on this shared fs, but
-    // their contents belong to the bundler. Wrap the bound fs so any app-code write
-    // under those prefixes fails `EROFS` (incl. new-file creation); `/app` writes
-    // still cross the Port to the parent.
+    // The bundler's own mounts, `/node_modules` and `/transpiled`, are on this shared fs too.
+    // They refuse every change themselves (`FileSystem/readOnlyMounts.ts`). `/app` writes
+    // cross the Port to the parent.
     // R3-409 (OUTERMOST): `fs.promises.watch` also carries the mount relay —
     // remote (server-side) changes on a space mount arrive as watch events,
     // merged with core's local ones (`mountWatchEvents.ts`).
@@ -265,21 +262,17 @@ class SandpackInstance {
     // R3-408 (inner): the fs apps seed through is race-tolerant — a StrictMode
     // double-boot must not see EEXIST/ENOENT for concurrent recursive mkdirs,
     // concurrent creates of the same new file, or creates racing their parent's
-    // mkdir. The EROFS guard rejects before anything is retried, so a
-    // read-only violation never loops through a retry.
+    // mkdir.
     //
     // IR-317: between them, an app's write streams write through their open file (`writeStreams.ts`).
     (globalThis as any).__sandpackSharedFs = withMountWatchRelay(
-      withReadOnlyMounts(
-        withWriteStreams(
-          withRaceTolerance(
-            bindContext({
-              root: '/',
-              pwd: APP_ROOT,
-            }).fs,
-          ),
+      withWriteStreams(
+        withRaceTolerance(
+          bindContext({
+            root: '/',
+            pwd: APP_ROOT,
+          }).fs,
         ),
-        ['/node_modules', '/transpiled'],
       ),
     );
 

@@ -1,8 +1,8 @@
 import { FsMethod, PromisesOf, wrapBoundFs } from './boundFsProxy';
 
 /**
- * `wrapBoundFs` is the shape `withReadOnlyMounts` and `withRaceTolerance` are
- * both built on, and it is layered on itself (the EROFS guard wraps the
+ * `wrapBoundFs` is the shape `withWriteStreams` and `withRaceTolerance` are
+ * both built on, and it is layered on itself (the first wraps the
  * race-tolerant proxy). These cases pin the three decisions it makes for both:
  * what reaches `wrapMethod`, that `.promises` is wrapped exactly once, and what
  * `promisesOf` answers before and after the app has touched `.promises`.
