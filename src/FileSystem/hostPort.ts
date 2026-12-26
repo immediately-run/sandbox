@@ -10,7 +10,7 @@
  *
  * and stores both in one step. So the first write after a cut names the file's length.
  */
-import { resolveMountConfig, type Inode } from '@zenfs/core';
+import { resolveMountConfig, type Inode, type InodeLike } from '@zenfs/core';
 import { Port, PortFS } from '@zenfs/core/backends/port.js';
 
 interface OpenFile {
@@ -18,15 +18,18 @@ interface OpenFile {
   inode: Inode;
   /** The size when the date was last set. A file may grow before it is cut. */
   size: number;
-  /** How long the file is, without the writes that are underway. */
+  /** How long the app has made it, without the writes that are underway. */
   length: number;
-  /** Whether it was cut, and the host doesn't have the length yet. */
-  unsent: boolean;
+  /** How long it is at the host, as far as this file knows. */
+  atHost: number;
+  /** Whether it was cut and the host has stored neither that nor a write since. The host then still
+   *  has the old text whole, and keeps it if the next write is refused. */
+  cut: boolean;
+  /** Whether a write was refused since that cut. */
+  refused: boolean;
   /** The writes that the host hasn't answered yet, by where their text ends. A new set each time the
    *  app sets the length, which the older ones no longer change. */
   underway: Set<{ end: number }>;
-  /** Whether a write was refused, so that ZenFS's size may be too long. */
-  refused: boolean;
 }
 
 /**
@@ -43,7 +46,7 @@ class OpenFiles {
 
   observe(inode: Inode): Inode {
     const { size } = inode;
-    const file: OpenFile = { inode, size, length: size, unsent: false, underway: new Set(), refused: false };
+    const file = { inode, size, length: size, atHost: size, cut: false, refused: false, underway: new Set<never>() };
     this.files.set(inode, file);
     const date = Object.getOwnPropertyDescriptor(inode, 'ctimeMs')!;
     Object.defineProperty(inode, 'ctimeMs', {
@@ -53,8 +56,8 @@ class OpenFiles {
         this.current = { file, before: { ...file } };
         // The app has set the length. If a write made the file grow, `writing` takes this back.
         if (inode.size !== file.size) {
-          const unsent = file.unsent || inode.size < file.size;
-          Object.assign(file, { size: inode.size, length: inode.size, unsent, underway: new Set(), refused: false });
+          const cut = file.cut || inode.size < file.size;
+          Object.assign(file, { size: inode.size, length: inode.size, cut, refused: false, underway: new Set() });
         }
         // A later write that sets no date must not be taken for one of this file. A stream would
         // make such writes, though ZenFS refuses an app's streams today.
@@ -74,32 +77,44 @@ class OpenFiles {
     const { underway } = file;
     const write = { end };
     underway.add(write);
+    const length = file.cut || file.atHost > lengthOf(file) ? lengthOf(file) : undefined;
     return {
-      length: file.unsent ? lengthOf(file) : undefined,
+      length,
       stored: () => {
         underway.delete(write);
+        file.atHost = Math.min(length ?? Infinity, Math.max(file.atHost, end));
         if (file.underway !== underway) return; // the length was set again meanwhile
         file.length = Math.max(file.length, end);
-        file.unsent = false;
-        correctSize(file);
+        file.cut = false;
+        setSize(file, lengthOf(file)); // it may still count a refused write
       },
       refused: () => {
         underway.delete(write);
-        if (file.underway === underway) file.refused = true;
+        if (file.underway !== underway) return;
+        // ZenFS sends its size when the file is closed. It must not count text that never arrived.
+        // After a cut it has to: the host knows a refused save by that size, and any other would
+        // cut the old text.
+        if (file.cut) file.refused = true;
+        else setSize(file, lengthOf(file));
       },
     };
   }
 
   /** For a `touch`: what to call once it has succeeded. */
-  touching(metadata: object): () => void {
+  touching(metadata: Partial<InodeLike>): () => void {
     const file = this.files.get(metadata);
     const underway = file?.underway;
+    const { size } = metadata;
     return () => {
-      if (!file || file.underway !== underway) return;
-      // After a refused write, the host takes the size for that of its text, and keeps the old one.
-      // So a cut is still to be sent, and until then the size must stay as the host knows it.
-      if (!file.refused) file.unsent = false;
-      else if (!file.unsent) correctSize(file);
+      if (!file || size === undefined) return;
+      const isNewest = file.underway === underway;
+      if (isNewest && file.cut && file.refused) {
+        // The host took that size for the refused write's, and kept its own. It does so only once.
+        setSize(file, file.atHost);
+        return;
+      }
+      file.atHost = size;
+      if (isNewest) file.cut = false;
     };
   }
 }
@@ -107,10 +122,8 @@ class OpenFiles {
 /** The other writes count too: a shorter length would cut their text. */
 const lengthOf = ({ length, underway }: OpenFile) => Math.max(length, ...[...underway].map(({ end }) => end));
 
-/** Take the text of a refused write out of ZenFS's size. Otherwise closing the file would send it. */
-const correctSize = (file: OpenFile) => {
-  if (file.refused) file.size = file.inode.size = lengthOf(file);
-  file.refused = false;
+const setSize = (file: OpenFile, size: number) => {
+  file.size = file.inode.size = size;
 };
 
 class HostPortFS extends PortFS {
