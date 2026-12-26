@@ -14,7 +14,7 @@ import { parseGitDependency } from './gitDependency';
  * is the SELF-HOST manifest, not npm's: the SDK's self-host build
  * (`immediately-run-sdk/scripts/build-selfhost.mjs`) writes only `{ name, main, module,
  * types }`, so no published self-hosted version carries `peerDependencies` (checked
- * 0.16.0 to 0.57.0, 2026-11-04; 0.93.2, 2026-11-23; 0.96.0, 2026-11-25). These are the peers every published SDK declares on npm
+ * 0.16.0 to 0.57.0, 2026-11-04; 0.93.2, 2026-11-23; 0.96.0, 2026-11-25; 0.102.0, 2026-12-26). These are the peers every published SDK declares on npm
  * (`npm view @immediately-run/sdk@<v> peerDependencies` for 0.16.0, 0.46.0 and latest all
  * give react and react-dom at `^19.0.0`). This is their one home in the sandbox;
  * `selfHostPeers.test.ts` fails if the installed npm SDK's peers drift from it. The versions
