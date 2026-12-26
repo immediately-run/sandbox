@@ -2,7 +2,7 @@
  * @jest-environment jsdom
  *
  * IR-312 — an app's shorter text and its length reach the host in one request. IR-317 — an app can
- * also write with a stream.
+ * also write with a stream. IR-352 — the stream closes the file that it opened.
  *
  * This boots the real frame, mounts both of its filesystems over real ports, and saves through the
  * `fs` that app code gets. ZenFS decides what is sent. Only the bundler is a stand-in.
@@ -322,6 +322,31 @@ describe.each(['/app', '/mnt/abc'] as const)('a stream to %s', (at) => {
     expect(await text()).toBe('the good text');
   });
 
+  it.each([
+    ['ends', 'w', 'NEW'],
+    ['is refused', 'w', 'the good text'],
+    ['is refused', 'a', 'the good text'],
+  ])('closes its file when it %s, opened with `%s`', async (how, flags, expected) => {
+    // ZenFS numbers a file one higher than the highest that is open.
+    const nextNumber = async () => {
+      const file = await appFs().open(path);
+      await file.close();
+      return file.fd;
+    };
+    const before = await nextNumber();
+    if (how === 'is refused') {
+      host.before = (method) => {
+        if (method === 'write') throw refusal();
+      };
+    }
+    const out = toPath({ flags }) as NodeJS.WritableStream;
+    const closed = new Promise((resolve) => out.on('close', resolve));
+    await stream(out, 'NEW').catch(() => undefined);
+    await closed;
+    expect(await nextNumber()).toBe(before);
+    expect(await text()).toBe(expected);
+  });
+
   it('writes to the open file that it was made for, when two of one path are open', async () => {
     const [cut, other] = [await appFs().open(path, 'r+'), await appFs().open(path, 'r+')];
     await cut.truncate(8);
@@ -330,4 +355,13 @@ describe.each(['/app', '/mnt/abc'] as const)('a stream to %s', (at) => {
     expect(host.writes).toContainEqual(['THE', 0, 8]);
     await Promise.all([cut.close(), other.close()]);
   });
+});
+
+it('refuses a stream to a file that an app may only read', () => {
+  // The guard has to be around the streams, which open their file themselves.
+  const open = () =>
+    void wholeFs()
+      .createWriteStream('/node_modules/x.js')
+      .on('error', () => undefined);
+  expect(open).toThrow(expect.objectContaining({ code: 'EROFS' }) as Error);
 });
