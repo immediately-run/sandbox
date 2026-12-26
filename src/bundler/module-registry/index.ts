@@ -106,6 +106,8 @@ export class ModuleRegistry {
   // The top-level dependency map of the current boot: only a failure of one of THESE is
   // deferred. A transitive failure means a declared package is broken, and fails the boot.
   private requestedDeps: Record<string, string> = {};
+  // The Git libraries that were mounted when the current boot resolved its dependencies.
+  private mountedLibraries: ReadonlySet<string> = new Set();
 
   bundler: Bundler;
 
@@ -237,12 +239,25 @@ export class ModuleRegistry {
     shouldFilterBuildDeps = true,
     lockset?: LocksetSection,
     echo?: LocksetEchoContext,
+    /** The Git libraries whose mount arrived, not all that the app declares. */
+    mountedLibraries: ReadonlySet<string> = new Set(),
   ): Promise<void> {
+    this.mountedLibraries = mountedLibraries;
     if (shouldFilterBuildDeps) {
       deps = filterBuildDeps(deps);
     }
 
-    const sortedDeps = sortObj(deps);
+    // IR-299: a refused name is not asked for at all. Left in, it would look like a package the
+    // CDN dropped, and the esm.sh fallback or the deferred-failure stub would register it.
+    const sortedDeps = sortObj(
+      Object.fromEntries(
+        Object.entries(deps).filter(([name]) => {
+          if (mayRegister(name)) return true;
+          if (!Object.hasOwn(SELF_HOST_BASES, name)) logger.warn(`Ignoring "${name}": not a package name`);
+          return false;
+        }),
+      ),
+    );
     this.requestedDeps = sortedDeps;
 
     // A sidecar lockset (PRETRANSPILED_ARTIFACTS_SPEC §5.4) replaces the
@@ -268,17 +283,7 @@ export class ModuleRegistry {
           // into the boot. Live resolution re-pins and retries instead.
           if (findUnrequestedPrereleases(sortedDeps, lockset.resolved).length === 0) {
             logger.debug('Using sidecar lockset, skipping dep_tree resolution', lockset.resolved);
-            // R3-844: git-form names resolve from the MOUNT, never the lockset
-            // (the runtime stripped them from its own input; a resolved entry
-            // under one — the CLI's gap-filler can produce one — would have
-            // preloadModules fetch a package the mount already provides). A git
-            // name the preset's AUGMENTATION re-introduced into the runtime's
-            // input (an app git-pinning core-js, say) is KEPT: the runtime still
-            // requests it, and dropping it would fail the completeness assert
-            // below on a package.json that boots fine live.
-            this.manifest = echo?.gitNames.size
-              ? lockset.resolved.filter((r) => !(echo.gitNames.has(r.n) && !(r.n in sortedDeps)))
-              : lockset.resolved;
+            this.manifest = lockset.resolved;
             resolvedFromLockset = true;
           } else {
             logger.warn('Sidecar lockset carries a prerelease no requested range asked for; resolving live');
@@ -306,7 +311,19 @@ export class ModuleRegistry {
       logger.debug('fetched manifest', this.manifest);
     }
 
-    this.manifest = this.manifest.filter(({ n }) => {
+    this.manifest = this.manifest.filter(({ n, d }) => {
+      // A name this run asks for is kept, also one that the app takes from Git: the preset's
+      // AUGMENTATION re-introduces a git-pinned core-js, say, and dropping its entry would fail
+      // the completeness assert below on a package.json that boots fine live.
+      if (!Object.hasOwn(sortedDeps, n)) {
+        // IR-299: an entry for a mounted library (an npm package that depends on its published
+        // version brings one) would be registered over the library's own files. Without the
+        // mount, that entry is all there is.
+        if (mountedLibraries.has(n)) return false;
+        // R3-844: a git-form name at the top comes from the app's declaration, which the CLI's
+        // gap-filler answers with the library's own version. npm need not have that.
+        if (d === 0 && echo?.gitNames.has(n)) return false;
+      }
       if (mayRegister(n)) return true;
       // A package that depends on the SDK brings an entry for it, which is nothing to report.
       if (!Object.hasOwn(SELF_HOST_BASES, n)) logger.warn(`Ignoring the resolved entry "${n}": not a package name`);
@@ -613,16 +630,16 @@ export class ModuleRegistry {
   private async _fetchEsmFallbackModule(name: string, range: string): Promise<NodeModule> {
     // Externalize every dependency the bundler can resolve by other means —
     // the CDN-resolved manifest deps and every self-hosted module (the SDK, via
-    // `SELF_HOST_BASES`) — so esm.sh emits bare imports the bundler resolves to
+    // `SELF_HOST_BASES`) and mounted Git library — so esm.sh emits bare imports the bundler resolves to
     // the shared instances (esp. react/react-dom/sdk) instead of bundling
     // duplicates — see esm-fallback.ts. The self-hosted names are the piece that
     // kept the fallback inert for first-party packages: the SDK is deliberately
     // excluded from CDN resolution (it lags npm), so it never appears in the
     // manifest, and esm.sh was bundling its own SDK chunk — which the
     // single-module fallback then refused (R3-566).
-    const externals = [...new Set([...this.manifest.map((d) => d.n), ...Object.keys(SELF_HOST_BASES)])].filter(
-      (n) => n !== name,
-    );
+    const externals = [
+      ...new Set([...this.manifest.map((d) => d.n), ...Object.keys(SELF_HOST_BASES), ...this.mountedLibraries]),
+    ].filter((n) => n !== name);
     const entryUrl = esmFallbackEntryUrl(name, range, externals);
 
     // Every module of the esm.sh graph is transpiled through the SAME chain the

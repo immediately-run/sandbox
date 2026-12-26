@@ -768,10 +768,10 @@ export class Bundler {
       // R3-293: a mounted git library brings its OWN dependencies. npm would have installed
       // them beside it; the mount path has no such step, so without this the first import
       // that reaches into the library dies on a package the APP never had a reason to
-      // declare. Added AFTER the strip (so a library cannot re-introduce a name that
-      // resolves from a mount or the self-host) and BEFORE the preset augmentation (so they
-      // get the same react/core-js treatment every other dependency does). App-wins on a
-      // clash — see `libraryContributedDependencies`.
+      // declare. Added AFTER the strip and BEFORE the preset augmentation (so they get the same
+      // react/core-js treatment every other dependency does). App-wins on a clash, and a
+      // mounted library wins over another one's declaration — see
+      // `libraryContributedDependencies`.
       const contributed = this.libraryContributedDependencies(dependencies, implicitPeerNames);
       if (Object.keys(contributed).length) {
         dependencies = { ...contributed, ...dependencies };
@@ -782,7 +782,13 @@ export class Bundler {
         ),
       );
 
-      await this.moduleRegistry.fetchManifest(dependencies, true, await this.readSidecarLockset(), locksetEcho);
+      await this.moduleRegistry.fetchManifest(
+        dependencies,
+        true,
+        await this.readSidecarLockset(),
+        locksetEcho,
+        new Set(this.gitLibraryDependencies.keys()),
+      );
 
       // Load all modules
       await this.moduleRegistry.preloadModules();
@@ -1556,6 +1562,9 @@ export class Bundler {
    * for something else and got yours" is exactly the kind of thing that surfaces later as
    * a mystery. A name in `implicitPeerNames` came from the vendored SDK's peers, not the
    * app's manifest (R3-1318), and the warning says so.
+   *
+   * A name that a mounted library provides is not contributed, or the CDN's copy would replace
+   * the mount (IR-299). One whose mount did not arrive is, so that something provides it.
    */
   private libraryContributedDependencies(
     appDependencies: Record<string, string>,
@@ -1572,6 +1581,10 @@ export class Bundler {
                 `${name}@${appDependencies[name]}, which wins (one flat dependency closure).`,
             );
           }
+          continue;
+        }
+        if (this.gitLibraryDependencies.has(name)) {
+          logger.warn(`Git-library '${libName}' asks for ${name}@${range}; the mounted Git library ${name} wins.`);
           continue;
         }
         const existing = contributed[name];
