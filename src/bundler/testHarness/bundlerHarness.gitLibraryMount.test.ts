@@ -130,6 +130,30 @@ describe('L3 [harness] git-library mount registers under /node_modules and resol
     expect(content).toBe('module.exports = 1;');
   });
 
+  // The library has a mount of its own inside `/node_modules`, so the read-only mount there
+  // doesn't cover it (IR-366).
+  it('refuses an app that writes to a library, even if the library can be written', async () => {
+    unmount = await mountLibraryFs('/mnt/writable', { 'index.js': 'module.exports = 1;' });
+    await h.bundler.registerGitLibraryMount('@scope/writable', '/mnt/writable');
+
+    const alias = '/node_modules/@scope/writable';
+    const { promises } = fs;
+    for (const call of [
+      () => promises.writeFile(`${alias}/index.js`, 'by the app'),
+      () => promises.writeFile(`${alias}/new.js`, 'by the app'),
+      () => promises.unlink(`${alias}/index.js`),
+      () => promises.mkdir(`${alias}/new`),
+    ]) {
+      await expect(call()).rejects.toMatchObject({ code: 'EROFS' });
+    }
+    expect(await promises.readdir(alias)).toEqual(['index.js']);
+    expect(await promises.readFile(`${alias}/index.js`, 'utf8')).toBe('module.exports = 1;');
+
+    // Where it is mounted itself, it can be written. So the alias is what refuses.
+    await promises.writeFile('/mnt/writable/index.js', 'module.exports = 2;');
+    expect(await promises.readFile(`${alias}/index.js`, 'utf8')).toBe('module.exports = 2;');
+  });
+
   // The R3-292 crash, as a test. A library repo carries files a consumer can never import —
   // lint configs, tests, CI — and the CLI pre-transpiles the whole repo, so an artifact
   // exists for them too. While registration EAGERLY registered every module-extension file,

@@ -2,7 +2,7 @@
   "format": "uncovered-lines-per-file/1",
   "files": {
     "src/FileSystem/CachedFS.ts": 4,
-    "src/FileSystem/RegistryFS.ts": 24,
+    "src/FileSystem/RegistryFS.ts": 14,
     "src/FileSystem/mountWatchEvents.ts": 2,
     "src/FileSystem/raceTolerance.ts": 16,
     "src/bundler/artifacts/artifactStore.ts": 2,

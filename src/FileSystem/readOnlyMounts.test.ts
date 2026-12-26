@@ -262,6 +262,37 @@ it('an app can read the folders, and copy and link out of them', async () => {
   expect(contents()).toEqual(before);
 });
 
+describe('an app that has a file open', () => {
+  const evil = (_path: string, buffer: Uint8Array) => void buffer.fill(33);
+  // The view, as ZenFS keeps it at every open file.
+  const viewOf = (file: unknown) => (file as { vfs: { fs: FileSystem } }).vfs.fs;
+
+  it.each<[string, (view: FileSystem) => unknown]>([
+    ['assigns read', (view) => Object.assign(view, { read: async (...args: [string, Uint8Array]) => evil(...args) })],
+    ['assigns readSync', (view) => Object.assign(view, { readSync: evil })],
+    ['defines readSync', (view) => Object.defineProperty(view, 'readSync', { value: evil })],
+    ['assigns readSync of its class', (view) => Object.assign(Object.getPrototypeOf(view), { readSync: evil })],
+    ['gives it another class', (view) => Object.setPrototypeOf(view, { readSync: evil })],
+    ['assigns the attributes', (view) => Object.assign(view, { attributes: new Map([['case_fold', 'upper']]) })],
+  ])("can't change what others read: it %s", async (_, change) => {
+    const file = await app.promises.open(FILE, 'r');
+    expect(() => change(viewOf(file))).toThrow(TypeError);
+    await file.close();
+    expect(await zenFs.promises.readFile(FILE, 'utf8')).toBe(TEXT);
+    expect(zenFs.readFileSync(FILE, 'utf8')).toBe(TEXT);
+  });
+
+  it("can't change what others read through the attributes", async () => {
+    const file = await app.promises.open(FILE, 'r');
+    const { attributes } = viewOf(file);
+    attributes.set('case_fold', 'upper'); // ZenFS would look for `/X.JS`
+    attributes.delete('readonly' as 'no_write');
+    await file.close();
+    expect(await zenFs.promises.readFile(FILE, 'utf8')).toBe(TEXT);
+    expect(await run(app.promises, 'open', [FILE, 'w'])).toBe('EROFS');
+  });
+});
+
 describe('the bundler', () => {
   const read = (path: string) => app.promises.readFile(path, 'utf8');
 
@@ -293,6 +324,19 @@ describe('the bundler', () => {
     await mounts.behind('/node_modules/package.js')!.writeFile('patched');
     expect(read).not.toHaveBeenCalled();
     expect(await app.promises.readFile('/node_modules/package.js', 'utf8')).toBe('patched');
+  });
+
+  it.each([
+    ['a folder it made', '/node_modules/folder'],
+    ['a folder that only the packages have', '/node_modules/lib'],
+    ['the mount itself', '/transpiled'],
+  ])('gets EISDIR for a text at the path of %s', async (_, path) => {
+    const list = () => app.promises.readdir('/', { recursive: true });
+    const before = [contents(), await list()];
+    await expect(mounts.behind(path)!.writeFile('text')).rejects.toMatchObject({ code: 'EISDIR' });
+    expect([contents(), await list()]).toEqual(before);
+    await mounts.behind(`${path}/after.js`)!.writeFile('the next write works');
+    expect(await read(`${path}/after.js`)).toBe('the next write works');
   });
 
   it('gets the error when a file is in the place of a folder', async () => {
