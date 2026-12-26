@@ -30,10 +30,15 @@
  *    itself to or embeds. Only Chromium is known to have it. In a browser without
  *    it, self-navigation stays open as the browser-parity floor.
  *  - the stub in `m3.html` replaces `RTCPeerConnection` so that an app gets an
- *    error that names the reason. It is not a boundary: a `blob:` page or a
- *    `srcdoc` child frame has a fresh constructor.
+ *    error that names the reason. On its own it is not a boundary: a `blob:` page
+ *    or a `srcdoc` child frame has a fresh constructor.
+ *  - in the built `m3.html`, `scripts/harden-m3-document.mjs` narrows `script-src`
+ *    to this build's own scripts, so such a page can't run the app's script. With
+ *    the stub, that closes WebRTC in a browser without the header. The page may
+ *    still load the bundler, which refuses to start there (`servedDocumentGuard.ts`).
  *
- * The header has no `<meta>` form, so `local.immediately.run` has the stub only.
+ * The header has no `<meta>` form, and a dev server serves `src/m3.html` as it is.
+ * So `local.immediately.run` has the stub, but neither of the other two.
  *
  * ### The `connect-src 'none'` deviation (the R3-234 architectural finding)
  *
@@ -106,10 +111,12 @@ export const M3_CONNECT_SOURCES: readonly string[] = [
  *
  * `default-src 'none'` is the §G1a baseline; every directive below it exists
  * because the *bundler* — not the app — needs it. Note that `script-src` is
- * deliberately permissive (`'unsafe-eval'` for evaluating the app's transpiled
- * modules, `'unsafe-inline'` for parcel's emitted import map): this policy is an
- * **egress** control, not a code-execution control. An M3 app is supposed to run
- * its own code; §G1a's promise is that it cannot ship what it sees anywhere.
+ * permissive here (`'unsafe-eval'` for evaluating the app's transpiled modules,
+ * `'unsafe-inline'` for parcel's emitted import map): this policy is an **egress**
+ * control, not a code-execution control. An M3 app is supposed to run its own code;
+ * §G1a's promise is that it cannot ship what it sees anywhere. The hosting header
+ * keeps this list, because the import map changes with every build. The `<meta>` of
+ * the built document replaces it with a stricter one.
  */
 export const M3_CSP_DIRECTIVES: ReadonlyArray<readonly [string, readonly string[]]> = [
   ['default-src', ["'none'"]],

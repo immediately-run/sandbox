@@ -27,20 +27,24 @@
  *
  * 1. Every document the Hosting config can serve is present in `dist/`.
  * 2. The hardened document carries a policy, and it is the one `m3Csp.ts`
- *    generates — a `m3.html` that shipped with an empty or stale `<meta>` is a
- *    missing document wearing its name.
+ *    generates, with the `script-src` that `harden-m3-document.mjs` makes for this
+ *    build: a hash for each inline script the document really contains. An `m3.html`
+ *    that shipped with an empty, stale or wider `<meta>` is a missing document
+ *    wearing its name, and one whose hash does not match breaks every M3 app.
  * 3. The two documents load the SAME bundler entry chunk — an M3 app must run the
  *    same bundler as every other stance, or "M3" quietly becomes a different
  *    product.
  *
  * `node scripts/check-dist-documents.mjs [distDir]`, and `--self-test` proves it
- * fails on each of those three faults (a check nobody has watched fail is a check
+ * fails on each of those faults (a check nobody has watched fail is a check
  * nobody knows works).
  */
 import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { readMetaCsp, strictPolicyFor } from './harden-m3-document.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -50,11 +54,6 @@ const REQUIRED_DOCUMENTS = [
   { file: 'm3.html', hardened: true },
 ];
 
-const readMetaCsp = (html) => {
-  const meta = /<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]*)"/i.exec(html);
-  return meta ? meta[1] : null;
-};
-
 /** The entry `<script type="module" src="…">` a document loads. */
 const entryScript = (html) => {
   const m = /<script\s+type="module"\s+src="([^"]+)"/i.exec(html);
@@ -62,7 +61,8 @@ const entryScript = (html) => {
 };
 
 /**
- * Read the expected policy out of the SOURCE OF TRUTH rather than restating it.
+ * Read the expected policy, before its `script-src` is tightened, out of the SOURCE
+ * OF TRUTH rather than restating it.
  * `m3Csp.ts` is TypeScript, so rather than compile it, take the policy from the
  * checked-in `src/m3.html` — which `src/security/m3Csp.test.ts` already gates
  * against `buildM3Csp()` on every test run. That keeps ONE generator and makes
@@ -96,11 +96,11 @@ export function checkDistDocuments(distDir, expected) {
       const policy = readMetaCsp(html);
       if (!policy) {
         problems.push(`UNPROTECTED ${file} — present but carries no Content-Security-Policy meta.`);
-      } else if (expected && policy !== expected) {
+      } else if (expected && policy !== strictPolicyFor(expected, html)) {
         problems.push(
-          `STALE ${file} — its policy is not the one src/m3.html carries.\n` +
+          `STALE ${file} — its policy is not the one src/m3.html carries, with this build's inline scripts by hash.\n` +
             `    built:    ${policy}\n` +
-            `    expected: ${expected}`,
+            `    expected: ${strictPolicyFor(expected, html)}`,
         );
       }
     }
@@ -125,12 +125,14 @@ export function checkDistDocuments(distDir, expected) {
 
 // ── self-test ────────────────────────────────────────────────────────────────
 // Fault injection, not inspection: build a good fixture, prove it passes, then
-// break it three ways and prove each one is caught by name.
+// break it and prove each fault is caught by name.
 function selfTest() {
   const dir = mkdtempSync(join(tmpdir(), 'dist-doc-selftest-'));
-  const POLICY = "default-src 'none'; connect-src 'self'";
+  const POLICY = "default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: data:; connect-src 'self'";
+  const INLINE = '<script type="importmap">{"imports":{}}</script><script data-stub>stub()</script>';
+  const STRICT = strictPolicyFor(POLICY, INLINE);
   const doc = (csp) =>
-    `<!DOCTYPE html><html><head>${
+    `<!DOCTYPE html><html><head>${INLINE}${
       csp ? `<meta http-equiv="Content-Security-Policy" content="${csp}" />` : ''
     }</head><body><script type="module" src="./index.abc123.js"></script></body></html>`;
 
@@ -139,7 +141,7 @@ function selfTest() {
       name: 'a healthy artifact set passes',
       write: () => {
         writeFileSync(join(dir, 'index.html'), doc(null));
-        writeFileSync(join(dir, 'm3.html'), doc(POLICY));
+        writeFileSync(join(dir, 'm3.html'), doc(STRICT));
       },
       expect: null,
     },
@@ -168,10 +170,26 @@ function selfTest() {
       expect: /STALE m3\.html/,
     },
     {
+      name: 'an m3.html whose script-src was never tightened is caught',
+      write: () => {
+        writeFileSync(join(dir, 'index.html'), doc(null));
+        writeFileSync(join(dir, 'm3.html'), doc(POLICY));
+      },
+      expect: /STALE m3\.html/,
+    },
+    {
+      name: 'an m3.html whose hash does not match its inline script is caught',
+      write: () => {
+        writeFileSync(join(dir, 'index.html'), doc(null));
+        writeFileSync(join(dir, 'm3.html'), doc(STRICT).replace('stub()', 'other()'));
+      },
+      expect: /STALE m3\.html/,
+    },
+    {
       name: 'two documents on DIFFERENT bundlers are caught',
       write: () => {
         writeFileSync(join(dir, 'index.html'), doc(null));
-        writeFileSync(join(dir, 'm3.html'), doc(POLICY).replace('./index.abc123.js', './other.def456.js'));
+        writeFileSync(join(dir, 'm3.html'), doc(STRICT).replace('./index.abc123.js', './other.def456.js'));
       },
       expect: /DIVERGED entry/,
     },

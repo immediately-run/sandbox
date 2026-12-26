@@ -26,8 +26,9 @@
     <!--
       Tells an app why WebRTC does not work here. It has to run before any app code.
       It is NOT the boundary: an app can move its frame to a `blob:` page, or embed a
-      `srcdoc` frame, and either has a fresh constructor. The `Connection-Allowlist`
-      header in `firebase.json` is what stops the packets there.
+      `srcdoc` frame, and either has a fresh constructor. What stops it there is the
+      `Connection-Allowlist` header in `firebase.json`, and the `script-src` that the
+      build writes into the policy above (`scripts/harden-m3-document.mjs`).
     -->
     <script data-m3-webrtc-stub>
       ['RTCPeerConnection', 'webkitRTCPeerConnection'].forEach(function (name) {
