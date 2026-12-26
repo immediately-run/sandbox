@@ -1,10 +1,17 @@
 import { readFileSync } from 'fs';
 import { join } from 'path';
+import { runInNewContext } from 'vm';
 
 import { PLATFORM_PACKAGES } from '@immediately-run/transpiler';
 
 import { CDN_ROOT, ESM_ORIGIN, npmTarballUrl, SELF_HOST_BASES, UNPKG_ROOT } from '../bundler/moduleOrigins';
-import { M3_CONNECT_SOURCES, M3_CSP_DIRECTIVES, M3_PERMISSIONS_POLICY, buildM3Csp } from './m3Csp';
+import {
+  M3_CONNECT_SOURCES,
+  M3_CSP_DIRECTIVES,
+  M3_PERMISSIONS_POLICY,
+  buildM3ConnectionAllowlist,
+  buildM3Csp,
+} from './m3Csp';
 
 const SRC = join(__dirname, '..');
 
@@ -12,6 +19,8 @@ const readMetaCsp = (html: string): string | null => {
   const meta = /<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]*)"/i.exec(html);
   return meta ? meta[1] : null;
 };
+
+const WEBRTC_STUB = /<script data-m3-webrtc-stub>([\s\S]*?)<\/script>/;
 
 const directive = (csp: string, name: string): string[] => {
   const found = csp
@@ -43,14 +52,74 @@ describe('M3 per-frame CSP (UI_AS_APPS §G1a / R3-234)', () => {
     });
 
     it('m3.html loads the SAME bundler entry point as index.html', () => {
-      // The two documents must differ ONLY in the policy: an M3 app has to run
-      // the same bundler, or "M3" quietly becomes a different product.
+      // The two documents must differ ONLY in the policy and the WebRTC stub: an
+      // M3 app has to run the same bundler, or "M3" quietly becomes a different product.
       const strip = (html: string) =>
-        html.replace(/<!--[\s\S]*?-->/g, '').replace(/<meta[^>]*Content-Security-Policy[\s\S]*?\/>/i, '');
+        html
+          .replace(/<!--[\s\S]*?-->/g, '')
+          .replace(/<meta[^>]*Content-Security-Policy[\s\S]*?\/>/i, '')
+          .replace(WEBRTC_STUB, '');
       const normalize = (html: string) => strip(html).replace(/\s+/g, ' ').trim();
       expect(normalize(readFileSync(join(SRC, 'm3.html'), 'utf8'))).toBe(
         normalize(readFileSync(join(SRC, 'index.html'), 'utf8')),
       );
+    });
+  });
+
+  describe('the WebRTC stub', () => {
+    const html = readFileSync(join(SRC, 'm3.html'), 'utf8');
+
+    /** Runs the stub that `m3.html` carries against a window with both constructors. */
+    const stubbedWindow = (): Record<string, unknown> => {
+      const window: Record<string, unknown> = {
+        RTCPeerConnection: class {},
+        webkitRTCPeerConnection: class {},
+      };
+      runInNewContext(WEBRTC_STUB.exec(html)![1], { window });
+      return window;
+    };
+
+    it('comes before the bundler entry script, so no app code runs first', () => {
+      const stub = html.search(WEBRTC_STUB);
+      expect(stub).toBeGreaterThan(-1);
+      expect(stub).toBeLessThan(html.indexOf('<script type="module"'));
+    });
+
+    it('is not on index.html, where apps use WebRTC today', () => {
+      expect(readFileSync(join(SRC, 'index.html'), 'utf8')).not.toMatch(/RTCPeerConnection/);
+    });
+
+    it.each(['RTCPeerConnection', 'webkitRTCPeerConnection'])('%s throws an error that says what to do', (name) => {
+      const Stub = stubbedWindow()[name] as new () => unknown;
+      expect(() => new Stub()).toThrow(
+        'WebRTC is not available to this app. Peer rooms will provide it: see PEER_ROOMS_SPEC.',
+      );
+    });
+
+    it.each(['RTCPeerConnection', 'webkitRTCPeerConnection'])('%s cannot be put back', (name) => {
+      expect(Object.getOwnPropertyDescriptor(stubbedWindow(), name)).toMatchObject({
+        writable: false,
+        configurable: false,
+      });
+    });
+  });
+
+  describe('the Connection-Allowlist header', () => {
+    const allowlist = buildM3ConnectionAllowlist();
+    const items = /^\((.*)\);redirects=allow$/.exec(allowlist)![1].split(' ');
+
+    it('has an entry for every address in connect-src, and for nothing else', () => {
+      const urls = M3_CONNECT_SOURCES.filter((source) => source.startsWith('https:'));
+      expect(urls).not.toHaveLength(0);
+      expect(items).toEqual(['response-origin', ...urls.map((url) => `"${url}*"`)]);
+    });
+
+    it('never mentions webrtc, which the default blocks', () => {
+      expect(allowlist).not.toMatch(/webrtc/i);
+    });
+
+    it('refuses a source it cannot express, instead of leaving it out', () => {
+      expect(() => buildM3ConnectionAllowlist(["'self'", 'wss:'])).toThrow(/no Connection-Allowlist form.*wss:/);
     });
   });
 
@@ -151,6 +220,10 @@ describe('M3 per-frame CSP (UI_AS_APPS §G1a / R3-234)', () => {
       expect(header('Content-Security-Policy')).toBe(policy);
     });
 
+    it('serves the Connection-Allowlist, which has no <meta> form', () => {
+      expect(header('Connection-Allowlist')).toBe(buildM3ConnectionAllowlist());
+    });
+
     it('serves the Permissions-Policy the <meta> form cannot carry', () => {
       expect(header('Permissions-Policy')).toBe(M3_PERMISSIONS_POLICY);
     });
@@ -158,7 +231,9 @@ describe('M3 per-frame CSP (UI_AS_APPS §G1a / R3-234)', () => {
     it('limits policy headers to the hardened document and companion runtime assets', () => {
       const policyPaths = hosting.headers
         .filter((block: { headers: { key: string }[] }) =>
-          block.headers.some(({ key }) => /^(Content-Security-Policy|Permissions-Policy)$/i.test(key)),
+          block.headers.some(({ key }) =>
+            /^(Content-Security-Policy|Permissions-Policy|Connection-Allowlist)$/i.test(key),
+          ),
         )
         .map((block: { source: string }) => block.source);
       expect(policyPaths.sort()).toEqual([
@@ -204,6 +279,7 @@ describe('M3 per-frame CSP (UI_AS_APPS §G1a / R3-234)', () => {
       const value = (key: string) => catchAll.headers.find((h: { key: string }) => h.key === key)?.value;
       expect(value('Content-Security-Policy')).toBe(policy);
       expect(value('Permissions-Policy')).toBe(M3_PERMISSIONS_POLICY);
+      expect(value('Connection-Allowlist')).toBe(buildM3ConnectionAllowlist());
     });
 
     it('resolves extensionless routes to the HARDENED document', () => {
