@@ -106,6 +106,8 @@ export class ModuleRegistry {
   // The top-level dependency map of the current boot: only a failure of one of THESE is
   // deferred. A transitive failure means a declared package is broken, and fails the boot.
   private requestedDeps: Record<string, string> = {};
+  // The Git libraries that were mounted when the current boot resolved its dependencies.
+  private mountedLibraries: ReadonlySet<string> = new Set();
 
   bundler: Bundler;
 
@@ -237,7 +239,10 @@ export class ModuleRegistry {
     shouldFilterBuildDeps = true,
     lockset?: LocksetSection,
     echo?: LocksetEchoContext,
+    /** The Git libraries whose mount arrived, not all that the app declares. */
+    mountedLibraries: ReadonlySet<string> = new Set(),
   ): Promise<void> {
+    this.mountedLibraries = mountedLibraries;
     if (shouldFilterBuildDeps) {
       deps = filterBuildDeps(deps);
     }
@@ -306,14 +311,19 @@ export class ModuleRegistry {
       logger.debug('fetched manifest', this.manifest);
     }
 
-    this.manifest = this.manifest.filter(({ n }) => {
-      // R3-844, IR-299: git-form names resolve from the MOUNT, whatever answered. An entry for
-      // one (the CLI's gap-filler can produce it, and so can an npm package that depends on the
-      // library's published version) would be registered over the library's own files. A git
-      // name the preset's AUGMENTATION re-introduced into the runtime's input (an app
-      // git-pinning core-js, say) is KEPT: the runtime still requests it, and dropping it
-      // would fail the completeness assert below on a package.json that boots fine live.
-      if (echo?.gitNames.has(n) && !Object.hasOwn(sortedDeps, n)) return false;
+    this.manifest = this.manifest.filter(({ n, d }) => {
+      // A name this run asks for is kept, also one that the app takes from Git: the preset's
+      // AUGMENTATION re-introduces a git-pinned core-js, say, and dropping its entry would fail
+      // the completeness assert below on a package.json that boots fine live.
+      if (!Object.hasOwn(sortedDeps, n)) {
+        // IR-299: an entry for a mounted library (an npm package that depends on its published
+        // version brings one) would be registered over the library's own files. Without the
+        // mount, that entry is all there is.
+        if (mountedLibraries.has(n)) return false;
+        // R3-844: a git-form name at the top comes from the app's declaration, which the CLI's
+        // gap-filler answers with the library's own version. npm need not have that.
+        if (d === 0 && echo?.gitNames.has(n)) return false;
+      }
       if (mayRegister(n)) return true;
       // A package that depends on the SDK brings an entry for it, which is nothing to report.
       if (!Object.hasOwn(SELF_HOST_BASES, n)) logger.warn(`Ignoring the resolved entry "${n}": not a package name`);
@@ -620,16 +630,16 @@ export class ModuleRegistry {
   private async _fetchEsmFallbackModule(name: string, range: string): Promise<NodeModule> {
     // Externalize every dependency the bundler can resolve by other means —
     // the CDN-resolved manifest deps and every self-hosted module (the SDK, via
-    // `SELF_HOST_BASES`) — so esm.sh emits bare imports the bundler resolves to
+    // `SELF_HOST_BASES`) and mounted Git library — so esm.sh emits bare imports the bundler resolves to
     // the shared instances (esp. react/react-dom/sdk) instead of bundling
     // duplicates — see esm-fallback.ts. The self-hosted names are the piece that
     // kept the fallback inert for first-party packages: the SDK is deliberately
     // excluded from CDN resolution (it lags npm), so it never appears in the
     // manifest, and esm.sh was bundling its own SDK chunk — which the
     // single-module fallback then refused (R3-566).
-    const externals = [...new Set([...this.manifest.map((d) => d.n), ...Object.keys(SELF_HOST_BASES)])].filter(
-      (n) => n !== name,
-    );
+    const externals = [
+      ...new Set([...this.manifest.map((d) => d.n), ...Object.keys(SELF_HOST_BASES), ...this.mountedLibraries]),
+    ].filter((n) => n !== name);
     const entryUrl = esmFallbackEntryUrl(name, range, externals);
 
     // Every module of the esm.sh graph is transpiled through the SAME chain the

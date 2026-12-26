@@ -72,10 +72,11 @@ export const depMapsEqual = (a: DepMap, b: DepMap): boolean => {
  * The fix (the item's second design option): compare the echo against the
  * PRE-strip map — recomputed here through the same shared `computeInputDepMap`
  * the CLI uses, so the two sides are one function, not mirrored logic — and
- * drop the git names from the APPLIED manifest (they resolve from the mount,
- * never the lockset; a name the preset's augmentation re-introduced into the
- * runtime's input is KEPT — its resolved entry is exactly what the runtime
- * still requests).
+ * drop the git names' own entries from the APPLIED manifest (they resolve from
+ * the mount, never the lockset; a name the preset's augmentation re-introduced
+ * into the runtime's input is KEPT — its resolved entry is exactly what the
+ * runtime still requests). An entry below the top, which an npm package's
+ * dependency brought, goes only if the library's mount arrived (IR-299).
  *
  * Two conditions this "pre-strip map the CLI mirrors" phrasing silently leans
  * on, named so the next divergence is diagnosable: (1) the CLI passes the app's
@@ -91,7 +92,7 @@ export const depMapsEqual = (a: DepMap, b: DepMap): boolean => {
  * A sidecar echoing extra names fails against it exactly as before; the only
  * newly tolerated asymmetry (git names present in the echo, absent from the
  * runtime's fetch input) is spelled by the runtime's own git-dependency parse,
- * and those names are REMOVED from the applied manifest, so a forged
+ * and their top-level entries are REMOVED from the applied manifest, so a forged
  * `github:`-valued echo entry can neither widen the match nor inject a fetch.
  */
 export interface LocksetEchoContext {
@@ -102,7 +103,7 @@ export interface LocksetEchoContext {
    *  a subset of `echoMap`'s keys — except a git-pinned BUILD dep, which
    *  `filterBuildDeps` removes from the echo map while the name stays here;
    *  harmless: the drop only removes, and closure already refuses an
-   *  undeclared depth-0 entry). Dropped from the applied manifest — except a
+   *  undeclared depth-0 entry). Dropped at depth 0 from the applied manifest — except a
    *  name the preset's augmentation re-introduced, which the runtime still
    *  requests. */
   gitNames: Set<string>;
