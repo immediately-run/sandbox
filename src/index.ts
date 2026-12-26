@@ -13,7 +13,7 @@ import { EvaluationError } from './errors/positionFromStack';
 import { errorMessage } from './errors/util';
 import { openHostPort } from './FileSystem/hostPort';
 import { withRaceTolerance } from './FileSystem/raceTolerance';
-import { withWriteStreams } from './FileSystem/writeStreams';
+import { withFileStreams } from './FileSystem/fileStreams';
 import { mountWatchRelay, withMountWatchRelay } from './FileSystem/mountWatchEvents';
 import { FormFactorService } from './formFactor/FormFactorService';
 import { REQUEST_FORM_FACTOR_MESSAGE } from './formFactor/formFactorState';
@@ -264,9 +264,9 @@ class SandpackInstance {
     // concurrent creates of the same new file, or creates racing their parent's
     // mkdir.
     //
-    // IR-317: between them, an app's write streams write through their open file (`writeStreams.ts`).
+    // IR-317: between them, an app's write streams write through their open file (`fileStreams.ts`).
     (globalThis as any).__sandpackSharedFs = withMountWatchRelay(
-      withWriteStreams(
+      withFileStreams(
         withRaceTolerance(
           bindContext({
             root: '/',
