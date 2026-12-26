@@ -78,6 +78,14 @@ describe('G0-4 [harness] /node_modules + /transpiled mount routing', () => {
     },
   );
 
+  it('replaces a listed-but-not-inlined file without fetching it, and no folder of a package', async () => {
+    await h.bundler.fs.writeFile('/node_modules/leftpad/big.js', 'by the bundler');
+    expect(await fs.promises.readFile('/node_modules/leftpad/big.js', 'utf8')).toBe('by the bundler');
+    expect(h.fetchOps).toEqual([]);
+    await expect(h.bundler.fs.writeFile('/node_modules/leftpad', 'x')).rejects.toMatchObject({ code: 'EISDIR' });
+    expect(await fs.promises.readdir('/node_modules/leftpad')).toEqual(['package.json', 'index.js', 'big.js']);
+  });
+
   it('a /node_modules read does not appear on the /app Port even alongside an /app read', async () => {
     // Sanity: an /app read DOES cross the Port, proving the spy is live — so the empty
     // result above is a real "zero Port traffic", not a dead spy.
