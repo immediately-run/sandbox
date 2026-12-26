@@ -1158,6 +1158,19 @@ export class Bundler {
     });
   }
 
+  /** Both the boot entry and a dynamic import can reach an adopted SDK module
+   * whose imports have yet to enter the transform queue. */
+  async compileModuleGraph(path: string): Promise<Module> {
+    try {
+      const entry = await this.transformModule(path);
+      await this.moduleFinishedPromise(path);
+      return entry;
+    } finally {
+      // A refused file reads as absent, so name the refusal, not the import that missed it.
+      this.moduleRegistry.assertIntegrity();
+    }
+  }
+
   async moduleFinishedPromise(id: string, moduleIds: Set<string> = new Set()): Promise<any> {
     if (moduleIds.has(id)) return;
 
@@ -2323,14 +2336,7 @@ export class Bundler {
     logger.debug('Resolved entrypoint:', resolvedEntryPoint);
 
     // Transform entrypoint and deps
-    let entryModule: Module;
-    try {
-      entryModule = await this.transformModule(resolvedEntryPoint);
-      await this.moduleFinishedPromise(resolvedEntryPoint);
-    } finally {
-      // A refused file reads as absent, so name the refusal, not the import that missed it.
-      this.moduleRegistry.assertIntegrity();
-    }
+    const entryModule = await this.compileModuleGraph(resolvedEntryPoint);
     logger.debug('Bundling finished, manifest:');
     logger.debug(this.modules);
 
