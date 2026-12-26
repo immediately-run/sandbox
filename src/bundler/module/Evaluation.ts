@@ -28,16 +28,24 @@ class EvaluationContext {
   async getModuleEvaluationContext(moduleName: string): Promise<EvaluationContext> {
     const resolvedModuleName = await this.resolve(moduleName);
     const { bundler } = this.evaluation.module;
+    // Keep the reverse edge for hot reload. A dynamic page is its own entry:
+    // a broken one must not become a prerequisite of every page importing its loader.
+    bundler.addInitiator(resolvedModuleName, this.id);
     // An adopted module has compiled text before its first evaluation.
     const cached = bundler.modules.get(resolvedModuleName);
     if (cached?.isCompiled && cached.evaluation) return cached.evaluation.context;
-    await this.evaluation.module.addDependency(resolvedModuleName);
     const moduleToEvaluate = await bundler.compileModuleGraph(resolvedModuleName);
     return moduleToEvaluate.evaluate().context;
   }
 
   async resolve(moduleName: string): Promise<string> {
-    return await this.evaluation.module.bundler.resolveAsync(moduleName, this.evaluation.module.filepath);
+    const { bundler, filepath } = this.evaluation.module;
+    try {
+      return await bundler.resolveAsync(moduleName, filepath);
+    } finally {
+      // Resolution itself can read a pinned file. A refused stat looks like a missing module.
+      bundler.moduleRegistry.assertIntegrity();
+    }
   }
 }
 
