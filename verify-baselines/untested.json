@@ -72,7 +72,7 @@
     "src/services/tests/realm-main.ts": 25,
     "src/services/tests/realm-worker.ts": 18,
     "src/services/tests/runner.ts": 2,
-    "src/utils/Debouncer.ts": 7,
+    "src/utils/Debouncer.ts": 3,
     "src/utils/Disposable.ts": 28,
     "src/utils/NamedPromiseQueue.ts": 3,
     "src/utils/WorkerMessageBus.ts": 6,
@@ -80,7 +80,7 @@
     "src/utils/emitter.ts": 15,
     "src/utils/fetch.ts": 28,
     "src/utils/html.ts": 14,
-    "src/utils/logger.ts": 9,
+    "src/utils/logger.ts": 4,
     "src/utils/nullthrows.ts": 1,
     "src/utils/path.ts": 76,
     "src/utils/sleep.ts": 2
