@@ -148,7 +148,7 @@ function reportSeedDiagnostics(seed: MdxMetadataAdditive): void {
 // constant's name, an equals sign and a quoted literal in this file: keep the
 // declaration below a single-quoted literal, and never write that shape anywhere else
 // in this file (a comment included).
-export const DEFAULT_SDK_VERSION = '0.96.0';
+export const DEFAULT_SDK_VERSION = '0.102.0';
 
 // Oldest version each self-hosted module may pin (SDK_PACKAGING_SPEC §5.1(b)).
 // Pins below the floor fail closed at resolve time with a clear error rather than
