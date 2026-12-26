@@ -10,55 +10,124 @@
  *
  * and stores both in one step. So the first write after a cut names the file's length.
  */
-import { resolveMountConfig, type Inode } from '@zenfs/core';
+import { resolveMountConfig, type Inode, type InodeLike } from '@zenfs/core';
 import { Port, PortFS } from '@zenfs/core/backends/port.js';
 
+interface OpenFile {
+  /** ZenFS's own. Its size counts the text of a write before that is sent, also if it is refused. */
+  inode: Inode;
+  /** The size when the date was last set. A file may grow before it is cut. */
+  size: number;
+  /** How long the app has made it, without the writes that are underway. */
+  length: number;
+  /** How long it is at the host, as far as this file knows. */
+  atHost: number;
+  /** Whether it was cut and the host has stored neither that nor a write since. The host then still
+   *  has the old text whole, and keeps it if the next write is refused. */
+  cut: boolean;
+  /** Whether a write since that cut was refused that reached the new end of the file. The host knows
+   *  a refused write by its end, so after a shorter one it stores the cut. */
+  refused: boolean;
+  /** The writes that the host hasn't answered yet, by where their text ends. A new set each time the
+   *  app sets the length, which the older ones no longer change. */
+  underway: Set<{ end: number }>;
+}
+
 /**
- * Knows which open files are shorter than the host thinks.
+ * Knows how long each open file is, and which are shorter than the host thinks.
  *
  * ZenFS's `write` doesn't say which open file it is for. But every open file has a metadata object
  * of its own, which `stat` or `createFile` returned. ZenFS sets its date right before it calls
  * `write`, in the same step, and right after it cuts the file.
  */
-class CutFiles {
-  private readonly cuts = new WeakMap<object, symbol>();
-  /** The file whose date was set in this step. */
-  private current: Inode | undefined;
+class OpenFiles {
+  private readonly files = new WeakMap<object, OpenFile>();
+  /** The file whose date was set in this step, and what was known of it before. */
+  private current: { file: OpenFile; before: OpenFile } | undefined;
 
-  observe(file: Inode): Inode {
-    // Compared with the size at the last date, because a file may grow before it is cut.
-    let { size } = file;
-    const date = Object.getOwnPropertyDescriptor(file, 'ctimeMs')!;
-    Object.defineProperty(file, 'ctimeMs', {
+  observe(inode: Inode): Inode {
+    const { size } = inode;
+    const file = { inode, size, length: size, atHost: size, cut: false, refused: false, underway: new Set<never>() };
+    this.files.set(inode, file);
+    const date = Object.getOwnPropertyDescriptor(inode, 'ctimeMs')!;
+    Object.defineProperty(inode, 'ctimeMs', {
       ...date,
       set: (value: number) => {
-        date.set!.call(file, value);
-        if (file.size < size) this.cuts.set(file, Symbol('cut'));
-        size = file.size;
-        this.current = file;
+        date.set!.call(inode, value);
+        this.current = { file, before: { ...file } };
+        // The app has set the length. If a write made the file grow, `writing` takes this back.
+        if (inode.size !== file.size) {
+          const cut = file.cut || inode.size < file.size;
+          Object.assign(file, { size: inode.size, length: inode.size, cut, refused: false, underway: new Set() });
+        }
         // A later write that sets no date must not be taken for one of this file.
         queueMicrotask(() => (this.current = undefined));
       },
     });
-    return file;
+    return inode;
   }
 
-  /** The length that the host doesn't have yet, and what to call once it has stored it. */
-  unsent(file: object | undefined = this.current): { length: number; stored: () => void } | undefined {
-    const cut = file && this.cuts.get(file);
-    if (!cut) return undefined;
+  /** For a write that ends at `end`: the length that the host doesn't have yet, if any, and what to
+   *  call with its answer. */
+  writing(end: number): { length?: number; stored: () => void; refused: () => void } | undefined {
+    if (!this.current) return undefined;
+    const { file, before } = this.current;
+    this.current = undefined;
+    Object.assign(file, before, { size: file.inode.size });
+    const { underway } = file;
+    const write = { end };
+    underway.add(write);
+    const length = file.cut || file.atHost > lengthOf(file) ? lengthOf(file) : undefined;
     return {
-      length: (file as Inode).size,
-      // A file that was cut again meanwhile has a new length to send.
+      length,
       stored: () => {
-        if (this.cuts.get(file) === cut) this.cuts.delete(file);
+        underway.delete(write);
+        file.atHost = Math.min(length ?? Infinity, Math.max(file.atHost, end));
+        if (file.underway !== underway) return; // the length was set again meanwhile
+        file.length = Math.max(file.length, end);
+        file.cut = false;
+        setSize(file, lengthOf(file)); // it may still count a refused write
       },
+      refused: () => {
+        underway.delete(write);
+        if (file.underway !== underway) return;
+        // ZenFS sends its size when the file is closed. It must not count text that never arrived.
+        // After a cut it has to: the host knows a refused save by that size, and any other would
+        // cut the old text.
+        if (file.cut) file.refused ||= end >= file.length;
+        else setSize(file, lengthOf(file));
+      },
+    };
+  }
+
+  /** For a `touch`: what to call once it has succeeded. */
+  touching(metadata: Partial<InodeLike>): () => void {
+    const file = this.files.get(metadata);
+    const underway = file?.underway;
+    const { size } = metadata;
+    return () => {
+      if (!file || size === undefined) return;
+      const isNewest = file.underway === underway;
+      if (isNewest && file.cut && file.refused) {
+        // The host took that size for the refused write's, and kept its own. It does so only once.
+        setSize(file, file.atHost);
+        return;
+      }
+      file.atHost = size;
+      if (isNewest) file.cut = false;
     };
   }
 }
 
+/** The other writes count too: a shorter length would cut their text. */
+const lengthOf = ({ length, underway }: OpenFile) => Math.max(length, ...[...underway].map(({ end }) => end));
+
+const setSize = (file: OpenFile, size: number) => {
+  file.size = file.inode.size = size;
+};
+
 class HostPortFS extends PortFS {
-  private readonly files = new CutFiles();
+  private readonly files = new OpenFiles();
 
   async stat(path: string): Promise<Inode> {
     return this.files.observe(await super.stat(path));
@@ -69,20 +138,24 @@ class HostPortFS extends PortFS {
   }
 
   async touch(...[path, metadata]: Parameters<PortFS['touch']>): Promise<void> {
-    const cut = this.files.unsent(metadata);
+    const stored = this.files.touching(metadata);
     await super.touch(path, metadata);
-    cut?.stored();
+    stored();
   }
 
-  /** Only until the host has stored the length. Later it may be an old one, and would cut what
-   *  others have added since. */
+  /** The length goes along only until the host has stored it. Later it may be an old one, and would
+   *  cut what others have added since. */
   async write(path: string, data: Uint8Array, offset: number): Promise<void> {
-    const cut = this.files.unsent();
-    if (!cut) return super.write(path, data, offset);
-    // ZenFS's own `write` passes three arguments on, whatever it is given.
-    const args = [path, data, offset, cut.length] as unknown as Parameters<PortFS['write']>;
-    await this.rpc('write', ...args);
-    cut.stored();
+    const file = this.files.writing(offset + data.byteLength);
+    const length = file?.length === undefined ? [] : [file.length];
+    try {
+      // ZenFS's own `write` passes three arguments on, whatever it is given.
+      await this.rpc('write', ...([path, data, offset, ...length] as unknown as Parameters<PortFS['write']>));
+    } catch (e) {
+      file?.refused();
+      throw e;
+    }
+    file?.stored();
   }
 }
 

@@ -4,13 +4,15 @@
  * IR-312 — an app's shorter text and its length reach the host in one request. IR-317 — an app can
  * also write with a stream. IR-352 — the stream closes the file that it opened.
  *
+ * Also after a refused write (IR-321), which leaves ZenFS with a size that the file never had.
+ *
  * This boots the real frame, mounts both of its filesystems over real ports, and saves through the
  * `fs` that app code gets. ZenFS decides what is sent. Only the bundler is a stand-in.
  */
 import { WritableStream } from 'stream/web';
 import { MessageChannel, type MessagePort as NodePort } from 'worker_threads';
-import { InMemory, mounts, type FileSystem } from '@zenfs/core';
-import { attachFS, Port } from '@zenfs/core/backends/port.js';
+import { InMemory, mounts, type FileSystem, type InodeLike } from '@zenfs/core';
+import { attachFS, Port, type PortFS } from '@zenfs/core/backends/port.js';
 
 const mockBundler = {
   setupModuleMounts: jest.fn(async () => undefined),
@@ -28,13 +30,16 @@ type Fs = typeof import('@zenfs/core').fs;
 const wholeFs = () => (globalThis as unknown as { __sandpackSharedFs: Fs }).__sandpackSharedFs;
 const appFs = () => wholeFs().promises;
 
+type Handle = Awaited<ReturnType<Fs['promises']['open']>>;
+
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 const fromParent = (data: Record<string, unknown>, port: NodePort) =>
   window.dispatchEvent(
     new MessageEvent('message', { data, ports: [port as unknown as MessagePort], source: window.parent as Window }),
   );
 
-/** The host's end of a mount. It takes a length along with a text, as site-main does. */
+/** The host's end of a mount. As in site-main (`serializeCowWrites.ts`), it takes a length along with
+ *  a text. It also knows a refused save by the size that closes it, and keeps the file's length. */
 function serve() {
   const { port1, port2 } = new MessageChannel();
   const store = InMemory.create({ label: 'host' }) as FileSystem;
@@ -45,7 +50,7 @@ function serve() {
     /** What each `write` asked for: the text, where it goes, and the length if it names one. */
     writes: [] as unknown[][],
     /** Called before each request is carried out. It may refuse it. */
-    before: undefined as ((method: 'write' | 'touch') => void | Promise<void>) | undefined,
+    before: undefined as ((method: 'write' | 'touch', text?: string) => void | Promise<void>) | undefined,
     text: async (path: string) => {
       const data = new Uint8Array((await store.stat(path)).size);
       await store.read(path, data, 0, data.length);
@@ -58,17 +63,30 @@ function serve() {
     },
     close: () => port1.close(),
   };
+  /** Path → the writes that no `touch` has followed yet. */
+  const answered = new Map<string, { end: number; ok: boolean }[]>();
   Object.assign(store, {
     write: async (path: string, data: Uint8Array, offset: number, ...rest: number[]) => {
       host.writes.push([Buffer.from(data).toString(), offset, ...rest]);
-      await host.before?.('write');
+      const end = offset + data.length;
+      const answer = (ok: boolean) => answered.set(path, [...(answered.get(path) ?? []), { end, ok }]);
+      try {
+        await host.before?.('write', Buffer.from(data).toString());
+      } catch (e) {
+        answer(false);
+        throw e;
+      }
       await write(path, data, offset);
-      const size = rest[0] ?? Math.max((await store.stat(path)).size, offset + data.length);
-      await touch(path, { size });
+      const size = Math.max((await store.stat(path)).size, end);
+      await touch(path, { size: Math.min(rest[0] ?? size, size) });
+      answer(true);
     },
-    touch: async (...args: Parameters<FileSystem['touch']>) => {
+    touch: async (path: string, metadata: Partial<InodeLike>) => {
       await host.before?.('touch');
-      await touch(...args);
+      const writes = answered.get(path)?.filter(({ end }) => end === metadata.size) ?? [];
+      answered.delete(path);
+      const isRefusedSave = writes.length > 0 && !writes.some(({ ok }) => ok);
+      if (!isRefusedSave) await touch(path, metadata);
     },
   });
   attachFS(port1 as never, store);
@@ -76,6 +94,10 @@ function serve() {
 }
 
 const refusal = () => Object.assign(new Error('refused'), { code: 'EIO' });
+
+const refuseWrites = (method: 'write' | 'touch') => {
+  if (method === 'write') throw refusal();
+};
 
 const hosts = { '/app': serve(), '/mnt/abc': serve() };
 
@@ -194,6 +216,224 @@ describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
     await file.close();
   });
 
+  it.each([
+    ['at once', async () => undefined],
+    ['after a `sync`', (file: Handle) => file.sync()],
+  ])('sends the length of what it writes %s after a refused longer text', async (_, meanwhile) => {
+    const file = await appFs().open(path, 'w');
+    host.before = () => {
+      throw refusal();
+    };
+    await expect(file.write('a longer text that is refused', 0)).rejects.toMatchObject({ code: 'EIO' });
+    host.before = undefined;
+    await meanwhile(file);
+    await file.write('NEW', 0);
+    expect(host.writes.at(-1)).toEqual(['NEW', 0, 3]);
+    expect(await host.text('/f.txt')).toBe('NEW');
+    await file.write('!', 3);
+    await file.close();
+    expect(host.writes.at(-1)).toEqual(['!', 3]);
+    expect(await host.text('/f.txt')).toBe('NEW!');
+  });
+
+  it.each(['sync', 'write'] as const)(
+    'closes a file at its own length after a refused write and a %s',
+    async (then) => {
+      const file = await appFs().open(path, 'r+');
+      host.before = () => {
+        throw refusal();
+      };
+      await expect(file.write(', and more', 13)).rejects.toMatchObject({ code: 'EIO' });
+      host.before = undefined;
+      if (then === 'sync') await file.sync();
+      else await file.write('THE', 0);
+      await file.chmod(0o600);
+      await file.close();
+      expect(await host.text('/f.txt')).toBe(then === 'sync' ? 'the good text' : 'THE good text');
+    },
+  );
+
+  describe('keeps the old text whole when every write after a cut is refused', () => {
+    const refuse = async (file: Handle, text: string) => {
+      host.before = refuseWrites;
+      await expect(file.write(text, 0)).rejects.toMatchObject({ code: 'EIO' });
+      host.before = undefined;
+    };
+
+    it.each<[string, (file: Handle) => Promise<unknown>]>([
+      ['the file is closed', async () => undefined],
+      ['a `sync`', (file) => file.sync()],
+      [
+        'a `sync` and a `chmod`',
+        async (file) => {
+          await file.sync();
+          await file.chmod(0o600);
+        },
+      ],
+      [
+        'a `sync` and one more refused write',
+        async (file) => {
+          await file.sync();
+          await refuse(file, 'NEW');
+        },
+      ],
+    ])('and then %s', async (_, then) => {
+      for (const text of ['NEW', 'a longer text that is refused']) {
+        const file = await appFs().open(path, 'w');
+        await refuse(file, text);
+        await then(file);
+        await file.close();
+        expect(await host.text('/f.txt')).toBe('the good text');
+      }
+    });
+  });
+
+  it('keeps what an earlier write to the same open file has left, too', async () => {
+    const file = await appFs().open(path, 'r+');
+    await file.write('THE', 0);
+    await file.truncate(0);
+    host.before = refuseWrites;
+    await expect(file.write('A NEW', 0)).rejects.toMatchObject({ code: 'EIO' });
+    host.before = undefined;
+    await file.sync();
+    await file.chmod(0o600);
+    await file.close();
+    expect(await host.text('/f.txt')).toBe('THE good text');
+  });
+
+  it('cuts a file whose write from before the cut is refused', async () => {
+    const file = await appFs().open(path, 'r+');
+    host.before = refuseWrites;
+    const refused = expect(file.write(', and more', 13)).rejects.toMatchObject({ code: 'EIO' });
+    await file.truncate(3);
+    await refused;
+    host.before = undefined;
+    await file.sync();
+    await file.chmod(0o600);
+    await file.close();
+    expect(await host.text('/f.txt')).toBe('the');
+  });
+
+  it.each([
+    ['ends where the cut was', ['NEW TEXT']],
+    ['ends later, and one that ends before the cut', ['A NEW TEXT', 'ab']],
+  ])('keeps the old text whole after a refused write that %s', async (_, texts) => {
+    const file = await appFs().open(path, 'r+');
+    await file.truncate(8);
+    host.before = refuseWrites;
+    for (const text of texts) await expect(file.write(text, 0)).rejects.toMatchObject({ code: 'EIO' });
+    host.before = undefined;
+    await file.sync();
+    await file.chmod(0o600);
+    await file.close();
+    expect(await host.text('/f.txt')).toBe('the good text');
+  });
+
+  it.each<[string, (file: Handle) => Promise<unknown>]>([
+    ['a `chmod`', (file) => file.chmod(0o600)],
+    [
+      'one more refused write',
+      async (file) => {
+        host.before = refuseWrites;
+        await expect(file.write('ab', 0)).rejects.toMatchObject({ code: 'EIO' });
+        host.before = undefined;
+      },
+    ],
+  ])('leaves a file cut after a refused write that ends before the cut, a `sync` and %s', async (_, then) => {
+    const file = await appFs().open(path, 'r+');
+    await file.truncate(8);
+    host.before = refuseWrites;
+    await expect(file.write('ab', 0)).rejects.toMatchObject({ code: 'EIO' });
+    host.before = undefined;
+    await file.sync();
+    expect(await host.text('/f.txt')).toBe('the good');
+    await then(file);
+    await file.close();
+    expect(await host.text('/f.txt')).toBe('the good');
+  });
+
+  it('cuts a file again after a refused write', async () => {
+    const file = await appFs().open(path, 'w');
+    host.before = refuseWrites;
+    await expect(file.write('NEW', 0)).rejects.toMatchObject({ code: 'EIO' });
+    host.before = undefined;
+    await file.truncate(0);
+    await file.sync();
+    await file.chmod(0o600);
+    await file.close();
+    expect(await host.text('/f.txt')).toBe('');
+  });
+
+  it('keeps the text whole when a cut was made during a `sync`, and the write after it is refused', async () => {
+    const file = await appFs().open(path, 'r+');
+    await file.truncate(8);
+    const synced = file.sync();
+    await file.truncate(0);
+    await synced;
+    host.before = refuseWrites;
+    await expect(file.write('NEW', 0)).rejects.toMatchObject({ code: 'EIO' });
+    host.before = undefined;
+    await file.close();
+    expect(await host.text('/f.txt')).toBe('the good');
+  });
+
+  it('appends right behind the text after a refused append', async () => {
+    const file = await appFs().open(path, 'a');
+    host.before = () => {
+      throw refusal();
+    };
+    await expect(file.write(', and more')).rejects.toMatchObject({ code: 'EIO' });
+    host.before = undefined;
+    await file.write('!');
+    await file.close();
+    expect(await host.text('/f.txt')).toBe('the good text!');
+  });
+
+  it.each([
+    ['first', ['a longer text', 'NEW']],
+    ['last', ['NEW', 'a longer text']],
+  ])('leaves no end of the old text when the longer of two writes is refused, sent %s', async (_, texts) => {
+    for (const next of [undefined, 'YES']) {
+      await appFs().writeFile(path, 'the good text');
+      const file = await appFs().open(path, 'w');
+      host.before = (_method, text) => {
+        if (text === 'a longer text') throw refusal();
+      };
+      await Promise.allSettled(texts.map((text) => file.write(text, 0)));
+      host.before = undefined;
+      if (next) await file.write(next, 0);
+      if (next) expect(await host.text('/f.txt')).toBe(next);
+      await file.close();
+      expect(await host.text('/f.txt')).toBe(next ?? 'NEW');
+    }
+  });
+
+  it('keeps the whole of a long text when a short one is written at the same moment', async () => {
+    const file = await appFs().open(path, 'w');
+    await Promise.all([file.write('abcdef', 0), file.write('X', 0)]);
+    expect(host.writes).toEqual([
+      ['abcdef', 0, 6],
+      ['X', 0, 6],
+    ]);
+    await file.close();
+    expect(await host.text('/f.txt')).toBe('Xbcdef');
+  });
+
+  it('sends the length of a file that was cut and then made longer', async () => {
+    const file = await appFs().open(path, 'r+');
+    await file.truncate(3);
+    await file.truncate(6);
+    await file.write('T', 0);
+    expect(host.writes).toEqual([['T', 0, 6]]);
+    await file.close();
+  });
+
+  it('waits 30 seconds for an answer, and keeps no copy and no date of the last read', () => {
+    const mounted = mounts.get(at)! as PortFS;
+    expect(mounted.timeout).toBe(30000);
+    expect([...mounted.attributes.keys()]).toEqual(expect.arrayContaining(['no_async_preload', 'no_atime']));
+  });
+
   it('sends each file its own length when two are saved at the same moment', async () => {
     await appFs().writeFile(`${at}/g.txt`, 'another good text');
     host.writes.length = 0;
@@ -221,7 +461,11 @@ describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
     const file = await appFs().open(path, 'r+');
     await file.truncate(3);
     await mounts.get(at)!.write('/f.txt', Buffer.from('!'), 13);
-    expect(host.writes).toEqual([['!', 13]]);
+    await file.write('T', 0);
+    expect(host.writes).toEqual([
+      ['!', 13],
+      ['T', 0, 3],
+    ]);
     await file.close();
   });
 });
