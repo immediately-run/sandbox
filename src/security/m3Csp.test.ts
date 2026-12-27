@@ -20,6 +20,17 @@ const readMetaCsp = (html: string): string | null => {
   return meta ? meta[1] : null;
 };
 
+/**
+ * Every row of a Hosting site that sets one of the M3 policies, as `<path> <header>`. Hosting
+ * applies all blocks that match a path, header names ignore case, and a later row replaces an
+ * earlier one. So a second row anywhere can switch a policy off.
+ */
+const policyRows = (site: { headers: { source?: string; regex?: string; headers: { key: string }[] }[] }): string[] =>
+  site.headers
+    .flatMap((block) => block.headers.map(({ key }) => `${block.source ?? block.regex} ${key.toLowerCase()}`))
+    .filter((row) => / (content-security-policy|permissions-policy|connection-allowlist)$/.test(row))
+    .sort();
+
 const WEBRTC_STUB = /<script data-m3-webrtc-stub>([\s\S]*?)<\/script>/;
 
 const directive = (csp: string, name: string): string[] => {
@@ -112,6 +123,20 @@ describe('M3 per-frame CSP (UI_AS_APPS §G1a / R3-234)', () => {
       const urls = M3_CONNECT_SOURCES.filter((source) => source.startsWith('https:'));
       expect(urls).not.toHaveLength(0);
       expect(items).toEqual(['response-origin', ...urls.map((url) => `"${url}*"`)]);
+    });
+
+    it('lists only hosts that the host page is known to keep out of its frame-src', () => {
+      // A page on a listed address is outside the header's protection (`m3Csp.ts`). If this
+      // fails, make the same change to `M3_CONNECT_HOSTS` in
+      // `site-main/src/security/csp.test.ts`, which checks the host page's `frame-src` against it.
+      const hosts = M3_CONNECT_SOURCES.filter((source) => source.startsWith('https:')).map((s) => new URL(s).hostname);
+      expect([...new Set(hosts)]).toEqual([
+        'sandpack-cdn-staging.blazingly.io',
+        'unpkg.com',
+        'registry.npmjs.org',
+        'esm.sh',
+        'immediately-run.github.io',
+      ]);
     });
 
     it('never mentions webrtc, which the default blocks', () => {
@@ -228,18 +253,14 @@ describe('M3 per-frame CSP (UI_AS_APPS §G1a / R3-234)', () => {
       expect(header('Permissions-Policy')).toBe(M3_PERMISSIONS_POLICY);
     });
 
-    it('limits policy headers to the hardened document and companion runtime assets', () => {
-      const policyPaths = hosting.headers
-        .filter((block: { headers: { key: string }[] }) =>
-          block.headers.some(({ key }) =>
-            /^(Content-Security-Policy|Permissions-Policy|Connection-Allowlist)$/i.test(key),
-          ),
-        )
-        .map((block: { source: string }) => block.source);
-      expect(policyPaths.sort()).toEqual([
-        '/companion-stage/compiler-*.js',
-        '/companion-stage/runner.html',
-        '/m3.html',
+    it('limits policy headers to the hardened document and companion runtime assets, each set once', () => {
+      expect(policyRows(hosting)).toEqual([
+        '/companion-stage/compiler-*.js content-security-policy',
+        '/companion-stage/runner.html content-security-policy',
+        '/companion-stage/runner.html permissions-policy',
+        '/m3.html connection-allowlist',
+        '/m3.html content-security-policy',
+        '/m3.html permissions-policy',
       ]);
     });
 
@@ -281,6 +302,14 @@ describe('M3 per-frame CSP (UI_AS_APPS §G1a / R3-234)', () => {
       expect(value('Content-Security-Policy')).toBe(policy);
       expect(value('Permissions-Policy')).toBe(M3_PERMISSIONS_POLICY);
       expect(value('Connection-Allowlist')).toBe(buildM3ConnectionAllowlist());
+    });
+
+    it('sets each policy once, so no other block can replace it', () => {
+      expect(policyRows(m3Site)).toEqual([
+        '** connection-allowlist',
+        '** content-security-policy',
+        '** permissions-policy',
+      ]);
     });
 
     it('resolves extensionless routes to the HARDENED document', () => {

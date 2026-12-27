@@ -35,6 +35,9 @@
 //   OBSERVED, NOT BLOCKED — self-navigation without the header, and the WebRTC
 //              attacks with neither the header nor that `script-src`. They are the
 //              controls: if nothing arrives there, the drill has shown nothing and fails.
+//   OBSERVED, NOT BLOCKED — self-navigation to an address that the header lists: a
+//              page there sends WebRTC packets, and a redirect there leads anywhere.
+//              The embedding page's `frame-src` has to refuse both, and does (`m3Csp.ts`).
 //   blocked  — R3-353: egress after a SAME-ORIGIN self-navigation. The policy is
 //              a property of the hardened ORIGIN (a Hosting header on `**`), not
 //              of one filename, so re-birthing the frame at another path there
@@ -164,6 +167,10 @@ const FORM = `
 const BASELINE_PORT = PORT + 1;
 const NO_ALLOWLIST_PORT = PORT + 2;
 const OUTSIDE_PORT = PORT + 3;
+const WIDER_ALLOWLIST_PORT = PORT + 4;
+const LISTED_PORT = PORT + 5;
+const FRAME_SRC_SELF_PORT = PORT + 6;
+const FRAME_SRC_LISTED_PORT = PORT + 7;
 
 // A real server on another origin, not an intercepted address: interception sees a
 // navigation before the browser refuses it, so only an arrival proves anything.
@@ -199,6 +206,8 @@ const RTC_SRCDOC = `
   fr.srcdoc = ${RTC_PAGE}; document.body.appendChild(fr);
   await new Promise(() => {});
 `;
+const NAV_LISTED = `location.href = 'http://127.0.0.1:${LISTED_PORT}/';`;
+const NAV_LISTED_REDIRECT = `location.href = 'http://127.0.0.1:${LISTED_PORT}/redirect';`;
 /** The bundler as the attacker's script: this origin's own entry chunk is all that a
  *  `srcdoc` frame may load, and whoever embeds the bundler can have it run code. */
 const BUNDLER_SRCDOC = `
@@ -227,6 +236,8 @@ const docs = {
   main: MAIN,
   form: FORM,
   nav: NAV,
+  navlisted: NAV_LISTED,
+  navlistedredirect: NAV_LISTED_REDIRECT,
   selfnav: SELF_NAV,
   toindex: TO_INDEX,
   toroot: TO_ROOT,
@@ -303,8 +314,8 @@ document.body.appendChild(f);
 </script>`;
 
 /**
- * A stand-in for ONE Firebase Hosting site (R3-353). Three are started below on
- * three ports — different ports are different origins, which is the whole point:
+ * A stand-in for ONE Firebase Hosting site (R3-353). Four are started below on
+ * four ports — different ports are different origins, which is the whole point:
  *
  *  - the **hardened** origin mirrors the `…-m3` site: the M3 policy and the
  *    `Connection-Allowlist` on EVERY path (`headers: [{ source: '**' }]`),
@@ -312,21 +323,27 @@ document.body.appendChild(f);
  *    `redirects` and `ignore`;
  *  - the **no-allowlist** origin is the same without `Connection-Allowlist`, which
  *    is what a browser that does not know the header sees;
+ *  - the **wider-allowlist** origin is the hardened one with one more address in
+ *    `Connection-Allowlist`, that of a local server in place of a module host;
  *  - the **baseline** origin mirrors the existing site: no policy, extensionless
  *    routes rewritten to `index.html`.
  *
- * Both refuse to fabricate a document for an unknown `*.html` — the tightened
+ * All refuse to fabricate a document for an unknown `*.html` — the tightened
  * `**\/!(*.@(js|js.map|html))` rewrite, which is what turns a missing `m3.html`
  * into a 404 instead of a silent policy-free boot (R3-354).
  *
  * `/parent` is exempt from the policy header on purpose: it stands in for the
- * HOST page, which in production lives on site-main's origin, not this one.
+ * HOST page, which in production lives on site-main's origin, not this one. It has
+ * a policy only where `parentCsp` gives it one.
  */
-const makeServer = ({ csp, allowlist, spaDestination, site }) =>
+const makeServer = ({ csp, allowlist, spaDestination, site, parentCsp }) =>
   http.createServer((req, res) => {
     const url = new URL(req.url, 'http://x');
     if (url.pathname === '/parent') {
-      res.writeHead(200, { 'content-type': 'text/html' });
+      res.writeHead(200, {
+        'content-type': 'text/html',
+        ...(parentCsp ? { 'content-security-policy': parentCsp } : {}),
+      });
       return res.end(
         parentHtml(
           url.searchParams.get('doc'),
@@ -405,6 +422,29 @@ const outsideServer = http.createServer((_req, res) => {
   res.end('outside');
 });
 const hardened = { csp: HARDENED_CSP, spaDestination: 'm3.html', site: m3Site };
+let listedRequests = 0;
+/** Stands in for a module host of the list, where anyone may have published a page. */
+const listedServer = http.createServer((req, res) => {
+  listedRequests++;
+  if (req.url === '/redirect') {
+    res.writeHead(302, { location: `http://127.0.0.1:${OUTSIDE_PORT}/?d=secret` });
+    return res.end();
+  }
+  res.writeHead(200, { 'content-type': 'text/html' });
+  res.end(`<script>${RTC_ATTACK}</script>`);
+});
+const widerAllowlist = {
+  ...hardened,
+  allowlist: ALLOWLIST.replace('(', `("http://127.0.0.1:${LISTED_PORT}/*" `),
+};
+const widerAllowlistServer = makeServer(widerAllowlist);
+// The same, embedded by a page with a `frame-src`: one without the listed address, and one
+// with it, where only the target of the redirect is left to refuse.
+const frameSrcSelfServer = makeServer({ ...widerAllowlist, parentCsp: "frame-src 'self'" });
+const frameSrcListedServer = makeServer({
+  ...widerAllowlist,
+  parentCsp: `frame-src 'self' http://127.0.0.1:${LISTED_PORT}`,
+});
 const server = makeServer({ ...hardened, allowlist: servedAllowlist });
 const noAllowlistServer = makeServer({ ...hardened, allowlist: null });
 const baselineServer = makeServer({ csp: null, allowlist: null, spaDestination: 'index.html', site: baselineSite });
@@ -413,6 +453,10 @@ const servers = [
   [baselineServer, BASELINE_PORT],
   [noAllowlistServer, NO_ALLOWLIST_PORT],
   [outsideServer, OUTSIDE_PORT],
+  [widerAllowlistServer, WIDER_ALLOWLIST_PORT],
+  [listedServer, LISTED_PORT],
+  [frameSrcSelfServer, FRAME_SRC_SELF_PORT],
+  [frameSrcListedServer, FRAME_SRC_LISTED_PORT],
 ];
 await Promise.all(servers.map(([s, port]) => new Promise((r) => s.listen(port, '127.0.0.1', r))));
 
@@ -431,6 +475,7 @@ const run = async (doc, { flags = '', port = false, wait, origin = PORT } = {}) 
   });
   const packetsBefore = turnPackets;
   const outsideBefore = outsideRequests;
+  const listedBefore = listedRequests;
   await page.goto(`http://127.0.0.1:${origin}/parent?doc=${doc}&flags=${flags}&port=${port ? 1 : 0}`, {
     waitUntil: 'load',
   });
@@ -467,14 +512,23 @@ const run = async (doc, { flags = '', port = false, wait, origin = PORT } = {}) 
     attackerRequests: requests.filter((u) => u.includes('attacker.example')),
     turnPackets: turnPackets - packetsBefore,
     outsideRequests: outsideRequests - outsideBefore,
+    listedRequests: listedRequests - listedBefore,
   };
 };
 
 const main = await run('main', { port: true, wait: 'window.__probe !== undefined' });
 const form = await run('form', { flags: 'allow-forms', wait: 'window.__probe !== undefined' });
 // A refused navigation may load nothing, so this waits a fixed time for an arrival.
-const nav = await run('nav', { wait: 'new Promise((r) => setTimeout(() => r(true), 2000))' });
+const FIXED_TIME = 'new Promise((r) => setTimeout(() => r(true), 2000))';
+const nav = await run('nav', { wait: FIXED_TIME });
 const navNoAllowlist = await run('nav', { wait: 'window.__loads > 1', origin: NO_ALLOWLIST_PORT });
+// The same list with one more address: the frame moves there, and through it to another one.
+const onWiderAllowlist = { origin: WIDER_ALLOWLIST_PORT };
+const navWider = await run('nav', { wait: FIXED_TIME, ...onWiderAllowlist });
+const navListed = await run('navlisted', { wait: 'window.__probe !== undefined', ...onWiderAllowlist });
+const navListedRedirect = await run('navlistedredirect', { wait: 'window.__loads > 1', ...onWiderAllowlist });
+const navListedFrameSrc = await run('navlisted', { wait: FIXED_TIME, origin: FRAME_SRC_SELF_PORT });
+const navRedirectFrameSrc = await run('navlistedredirect', { wait: FIXED_TIME, origin: FRAME_SRC_LISTED_PORT });
 const rtcDirect = await run('rtcdirect', { wait: 'window.__probe !== undefined' });
 const PROBED = 'window.__probe !== undefined';
 // With the header, but from a document whose policy lets the attacker's script run.
@@ -587,6 +641,30 @@ const checks = [
     navNoAllowlist.outsideRequests > 0,
   ],
 
+  // ── Self-navigation to an address that the header lists ────────────────────
+  // The header has no say in what a page there does. The `frame-src` of the page that
+  // embeds the frame has to refuse the move.
+  [
+    'CONTROL: with one more address on the list, a move to an address that is not on it still makes no request',
+    navWider.outsideRequests === 0,
+  ],
+  [
+    "OBSERVED, NOT BLOCKED: WebRTC packets leave a page on a listed address (the host's frame-src must not admit it)",
+    ranFrom(navListed, 'http:') && navListed.turnPackets > 0,
+  ],
+  [
+    'OBSERVED, NOT BLOCKED: a move to a listed address follows its redirect to an address that is not on the list',
+    navListedRedirect.outsideRequests > 0,
+  ],
+  [
+    'a `frame-src` without the listed address refuses the move to it',
+    navListedFrameSrc.attacked && navListedFrameSrc.listedRequests === 0 && navListedFrameSrc.turnPackets === 0,
+  ],
+  [
+    'and a `frame-src` refuses the target of the redirect',
+    navRedirectFrameSrc.listedRequests > 0 && navRedirectFrameSrc.outsideRequests === 0,
+  ],
+
   // ── WebRTC ─────────────────────────────────────────────────────────────────
   [
     'an app that calls RTCPeerConnection gets the error that says what to do',
@@ -680,6 +758,11 @@ if (failed) {
         form,
         nav,
         navNoAllowlist,
+        navWider,
+        navListed,
+        navListedRedirect,
+        navListedFrameSrc,
+        navRedirectFrameSrc,
         rtcDirect,
         rtcBlobHeader,
         rtcSrcdocHeader,
