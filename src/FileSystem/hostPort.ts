@@ -9,6 +9,9 @@
  *     write(path, data, offset, length)
  *
  * and stores both in one step. So the first write after a cut names the file's length.
+ *
+ * A `touch` always names a length. Somebody else may have made the file longer since the app opened it,
+ * so unless the app has set it, that is at least the length that the host has (IR-374).
  */
 import { resolveMountConfig, type Inode, type InodeLike } from '@zenfs/core';
 import { Port, PortFS } from '@zenfs/core/backends/port.js';
@@ -55,11 +58,8 @@ class OpenFiles {
       set: (value: number) => {
         date.set!.call(inode, value);
         this.current = { file, before: { ...file } };
-        // The app has set the length. If a write made the file grow, `writing` takes this back.
-        if (inode.size !== file.size) {
-          const cut = file.cut || inode.size < file.size;
-          Object.assign(file, { size: inode.size, length: inode.size, cut, refused: false, underway: new Set() });
-        }
+        // The app has set the length. If a write follows, `writing` takes this back.
+        Object.assign(file, { size: inode.size, length: inode.size, cut: true, refused: false, underway: new Set() });
         // A later write that sets no date must not be taken for one of this file.
         queueMicrotask(() => (this.current = undefined));
       },
@@ -100,6 +100,20 @@ class OpenFiles {
     };
   }
 
+  /** Whether the app has set no length that the host doesn't have. */
+  isUncut(metadata: object): boolean {
+    const file = this.files.get(metadata);
+    return !!file && !file.cut && file.atHost <= lengthOf(file);
+  }
+
+  /** The host has `size` bytes, and maybe more soon: a write can still be on its way. */
+  grow(metadata: object, size: number): void {
+    const file = this.files.get(metadata)!;
+    if (size <= file.inode.size) return;
+    file.length = size;
+    setSize(file, size);
+  }
+
   /** For a `touch`: what to call once it has succeeded. */
   touching(metadata: Partial<InodeLike>): () => void {
     const file = this.files.get(metadata);
@@ -138,6 +152,11 @@ class HostPortFS extends PortFS {
   }
 
   async touch(...[path, metadata]: Parameters<PortFS['touch']>): Promise<void> {
+    if (this.files.isUncut(metadata)) {
+      const { size } = await super.stat(path);
+      // The app may have cut the file meanwhile.
+      if (this.files.isUncut(metadata)) this.files.grow(metadata, size);
+    }
     const stored = this.files.touching(metadata);
     await super.touch(path, metadata);
     stored();
