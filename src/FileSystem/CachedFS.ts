@@ -3,6 +3,7 @@ import gensync, { Gensync } from 'gensync';
 
 import * as logger from '../utils/logger';
 import { Emitter } from '../utils/emitter';
+import { ReadOnlyMounts } from './readOnlyMounts';
 
 export interface CachedFSChangeEvent {
   path: string;
@@ -55,6 +56,9 @@ export class CachedFS {
   private onFileChangedEmitter = new Emitter<CachedFSChangeEvent>();
   onFileChanged = this.onFileChangedEmitter.event;
   private watcherStarted = false;
+
+  /** The bundler's own folders. Everyone else can only read them. */
+  readonly readOnlyMounts = new ReadOnlyMounts();
 
   /** Gensync wrappers the resolver consumes (async-only — sync handlers throw). */
   readFile: Gensync<(filepath: string) => string>;
@@ -168,28 +172,34 @@ export class CachedFS {
   }
 
   /**
-   * Write THROUGH to the bound context (the mount table) — `/node_modules` writes
-   * land on the CopyOnWrite writable side, `/empty.js` on the root tmpfs — then
-   * update the read memo. Parent dirs are materialized first (the writable tmpfs
-   * does not auto-create them). No bundler writes target `/app` (spec §3.4).
+   * Write THROUGH to the mounts — `/node_modules` writes land on the CopyOnWrite
+   * writable side, `/empty.js` on the root tmpfs — then update the read memo.
+   * Parent dirs are materialized first (the writable tmpfs does not auto-create
+   * them). No bundler writes target `/app` (spec §3.4).
    */
   async writeFile(path: string, content: string): Promise<void> {
-    const dir = path.slice(0, path.lastIndexOf('/'));
-    if (dir) {
-      await this.boundContext.fs.promises.mkdir(dir, { recursive: true }).catch(() => undefined);
+    const own = this.readOnlyMounts.behind(path);
+    if (own) {
+      await own.writeFile(content);
+    } else {
+      const dir = path.slice(0, path.lastIndexOf('/'));
+      if (dir) {
+        await this.boundContext.fs.promises.mkdir(dir, { recursive: true }).catch(() => undefined);
+      }
+      await this.boundContext.fs.promises.writeFile(path, content);
     }
-    await this.boundContext.fs.promises.writeFile(path, content);
     this.fileCache.set(path, content);
     this.pathKindCache.set(path, 'file');
   }
 
   /**
-   * Delete a file from the bound context (used to drop `/transpiled/<path>.js` on
+   * Delete a file (used to drop `/transpiled/<path>.js` on
    * `resetCompilation`, PRETRANSPILED_ARTIFACTS_SPEC §5.3) and update the memo.
    * Tolerates a missing file (the entry may never have been written through).
    */
   async deleteFile(path: string): Promise<void> {
-    await this.boundContext.fs.promises.unlink(path).catch(() => undefined);
+    const own = this.readOnlyMounts.behind(path);
+    await (own ? own.unlink() : this.boundContext.fs.promises.unlink(path)).catch(() => undefined);
     this.fileCache.delete(path);
     this.bytesCache.delete(path);
     this.pathKindCache.set(path, 'absent');
@@ -224,6 +234,7 @@ export class CachedFS {
 
     const kind = this.pathKindCache.get(path);
     if (kind === 'absent') {
+      // With the code a first read reports, so that `isNotFoundError` sees both alike.
       throw Object.assign(new Error(`File ${path} not found`), { code: 'ENOENT' });
     }
     // ZenFS answers a directory read with the directory's encoded listing, not an error.

@@ -22,6 +22,7 @@
  */
 import { FS_CHANGE } from '../generated/protocol';
 import { joinMountPath } from '../FileSystem/mountWatchEvents';
+import { underAppRoot } from '../fsLayout';
 
 /** One server-side change in a mount batch: the path (mount-relative, leading
  *  slash) and its kind — the Node `watch` event mapping is `add`/`remove` →
@@ -183,5 +184,52 @@ export class FsChangeGate {
     // extra compile for a genuinely new batch that happens to reuse it.
     if (verdict.epoch !== undefined) this.lastAdmittedEpoch = verdict.epoch;
     return true;
+  }
+}
+
+/** Apply one working-tree batch: invalidate and rebuild, then tell app code. The bundler gets
+ *  the paths under `APP_ROOT`; app code gets them as the host sent them, repo-relative with a
+ *  leading slash. A batch the gate refuses does none of this. */
+export function applyWorktreeBatch(
+  message: FsChangeAdmissionInput,
+  gate: FsChangeGate,
+  deps: {
+    markFilesChanged(paths: string[]): void;
+    scheduleCompile(): void;
+    announce(paths: string[]): void;
+  },
+): void {
+  if (!gate.admit(message)) return;
+  const paths = message.paths ?? [];
+  deps.markFilesChanged(paths.map((path) => underAppRoot(path)));
+  deps.scheduleCompile();
+  // Last: listeners are app code, and must never cost the rebuild.
+  deps.announce(paths);
+}
+
+/** Tells app code which files a batch changed. The working tree is usually the app's own; a
+ *  panel app that follows the edited repository (the editor, the file explorer) hears that
+ *  repository's paths too. Listeners are isolated: one that throws does not silence the rest. */
+export class FilesChangedAnnouncer {
+  private listeners = new Set<(paths: string[]) => void>();
+
+  constructor(private onListenerError: (error: unknown) => void) {}
+
+  /** Returns the unsubscribe function. */
+  subscribe(listener: (paths: string[]) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  announce(paths: string[]): void {
+    for (const listener of [...this.listeners]) {
+      try {
+        listener([...paths]);
+      } catch (error) {
+        this.onListenerError(error);
+      }
+    }
   }
 }

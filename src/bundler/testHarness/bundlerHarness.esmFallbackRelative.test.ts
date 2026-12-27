@@ -1,7 +1,6 @@
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { PLATFORM_CORE_JS_VERSION } from '@immediately-run/transpiler';
-import { mounts } from '@zenfs/core';
 
 import { createBundlerHarness, installEvalGlobals, type BundlerHarness } from './bundlerHarness';
 import { underAppRoot } from '../../fsLayout';
@@ -198,6 +197,10 @@ it('a named export miss hydrates its canonical target and keeps the synthesized 
         'app-selected': '^1',
         fs: '^1',
         '@immediately-run/sdk': '^1',
+        node_modules: '^1',
+        '@immediately-run/node_modules': '^1',
+        '__node-unsupported': '^1',
+        '.hidden': '^1',
       },
       exports: { '.': './different.js', './answer': { require: './dist/named.cjs' } },
     }),
@@ -257,6 +260,9 @@ it('loads declared dependencies on demand at their published range, sharing conc
   expect(await registry.ensureFallbackDeclaredDependency('fs', importer)).toBe(false);
   expect(await registry.ensureFallbackDeclaredDependency('@immediately-run/sdk', importer)).toBe(false);
   expect(await registry.ensureFallbackDeclaredDependency('core-js', importer)).toBe(false);
+  for (const name of ['node_modules', '@immediately-run/node_modules', '__node-unsupported', '.hidden']) {
+    expect(await registry.ensureFallbackDeclaredDependency(`${name}/react`, importer)).toBe(false);
+  }
   const original = h.bundler.parsedPackageJSON;
   h.bundler.parsedPackageJSON = {
     ...JSON.parse(await h.bundler.fs.readFileAsync(underAppRoot('/package.json'))),
@@ -271,7 +277,9 @@ it('loads declared dependencies on demand at their published range, sharing conc
 });
 
 it('concurrent immutable package reads never copy files up solely to update atime', async () => {
-  const cow = mounts.get('/node_modules') as unknown as { writable: { exists(path: string): Promise<boolean> } };
+  const cow = h.bundler.fs.readOnlyMounts['mounted'].get('/node_modules')!.fs as unknown as {
+    writable: { exists(path: string): Promise<boolean> };
+  };
   // This path has not been opened by the resolver or compiler above.
   expect(await cow.writable.exists('/core-js/leaf/index.cjs')).toBe(false);
   const file = 'unused/read-race.js';

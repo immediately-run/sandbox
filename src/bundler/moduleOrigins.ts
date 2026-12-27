@@ -33,6 +33,17 @@ export const UNPKG_ROOT = 'https://unpkg.com/';
 export const unpkgFileUrl = (name: string, version: string, relPath: string): string =>
   `${UNPKG_ROOT}${name}@${version}/${relPath}`;
 
+/**
+ * npm's registry, for one package's tarball: `core-js`, which loads whole (IR-150). The path
+ * keeps the frame's reach to that package's downloads, because the registry's other paths
+ * accept writes from anyone with a token.
+ */
+export const NPM_TARBALL_ROOT = 'https://registry.npmjs.org/core-js/-/';
+
+/** The registry URL of a package's tarball at an exact version. Such a URL is immutable. */
+export const npmTarballUrl = (name: string, version: string): string =>
+  `https://registry.npmjs.org/${name}/-/${name.slice(name.indexOf('/') + 1)}-${version}.tgz`;
+
 /** The esm.sh fallback for packages the primary CDN cannot resolve. */
 export const ESM_ORIGIN = 'https://esm.sh';
 

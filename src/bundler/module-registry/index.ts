@@ -2,6 +2,8 @@ import {
   assertDependenciesResolved,
   concreteVersion,
   findUnrequestedPrereleases,
+  pinPlatformPackages,
+  PLATFORM_PACKAGES,
   transformFile,
 } from '@immediately-run/transpiler';
 
@@ -15,7 +17,15 @@ import { ModuleNotFoundError } from '../../errors/ModuleNotFound';
 import { filterBuildDeps } from './build-dep';
 import { depMapsEchoMatch, locksetClosureValid, LocksetEchoContext, LocksetSection } from './lockset';
 import { ICDNModule, ICDNModuleFile, IResolvedDependency, fetchManifest, fetchModule } from './module-cdn';
-import { bundledIndexPath, bundledPackagePath, decodeBundledModule, parseBundledIndex } from './bundledPackages';
+import {
+  bundledIndexPath,
+  bundledPackagePath,
+  decodeBundledModule,
+  parseBundledIndex,
+  type BundledIndex,
+} from './bundledPackages';
+import { nativePinnedFetcher, PackageIntegrityError, PinnedPackage, type PinnedFetcher } from './pinnedPackage';
+import { pinnedHashesFor, type SdkIntegrity } from '../sdkIntegrity';
 import { SELF_HOST_BASES } from '../moduleOrigins';
 import {
   EsmFallbackFetcher,
@@ -29,6 +39,8 @@ import {
   nativeEsmFallbackFetcher,
   nativeEsmFallbackSubpathLoader,
   nativeEsmFallbackPackageIndexLoader,
+  resolveEsmVersion,
+  resolveExactPackage,
   synthesizeEsmFallbackModule,
   withFallbackSubpathExports,
 } from './esm-fallback';
@@ -46,6 +58,19 @@ import { scanCjsModule } from '../transforms/raw-cjs/scan';
 // dependency => version range
 export type DepMap = { [depName: string]: string };
 
+/**
+ * Whether files from outside may be registered under this name. They land in
+ * `/node_modules/<name>/`, so it must be a package's own name, and none of these (IR-150):
+ * - a folder in a package (`react/cjs`), or one that lookups try first (`node_modules`);
+ * - a self-hosted package: its files are vendored, so the CDN has no part in them;
+ * - a name with a leading `_` or `.`. npm has none, and `__csb_runtimes` is the platform's.
+ */
+const mayRegister = (name: string): boolean =>
+  packageNameOf(name) === name &&
+  !Object.hasOwn(SELF_HOST_BASES, name) &&
+  !name.startsWith('_') &&
+  !name.split('/').some((segment) => segment === 'node_modules' || segment.startsWith('.'));
+
 // The resolution-completeness guard (`assertDependenciesResolved`) lives in
 // @immediately-run/transpiler alongside `computeInputDepMap`, the single source
 // of truth shared with the CLI cache-zip builder (PRETRANSPILED_ARTIFACTS_SPEC
@@ -59,7 +84,16 @@ export class ModuleRegistry {
 
   // Bundled-package index (R3-49a): `name@version` → in-zip filename. `undefined`
   // = not yet loaded; `null` = no bundle present / malformed (resolve live).
-  private bundledIndex: Map<string, string> | null | undefined = undefined;
+  private bundledIndex: BundledIndex | null | undefined = undefined;
+
+  // The host's hashes, and the packages loaded against them (IR-150). `RegistryFS` reads
+  // such a package's files through its `PinnedPackage`, so nothing reads unchecked bytes.
+  private hostHashes: SdkIntegrity | undefined;
+  private pinnedPackages = new Map<string, PinnedPackage>();
+  private pinnedFetcher: PinnedFetcher = nativePinnedFetcher;
+  // The first package whose bytes did not match. The file system reports a failed read as an
+  // absent file, so the boot asks for this before it runs anything.
+  private integrityFailure: PackageIntegrityError | undefined;
 
   // Packages the primary CDN dropped that we route through the esm.sh fallback
   // (name → requested range). Consulted in `_fetchModule` to synthesize the
@@ -72,6 +106,8 @@ export class ModuleRegistry {
   // The top-level dependency map of the current boot: only a failure of one of THESE is
   // deferred. A transitive failure means a declared package is broken, and fails the boot.
   private requestedDeps: Record<string, string> = {};
+  // The Git libraries that were mounted when the current boot resolved its dependencies.
+  private mountedLibraries: ReadonlySet<string> = new Set();
 
   bundler: Bundler;
 
@@ -100,6 +136,7 @@ export class ModuleRegistry {
     private esmFallbackFetcher: EsmFallbackFetcher | null = nativeEsmFallbackFetcher,
     private esmFallbackSubpathLoader: EsmFallbackSubpathLoader | null = nativeEsmFallbackSubpathLoader,
     private esmFallbackPackageIndexLoader: EsmFallbackPackageIndexLoader | null = nativeEsmFallbackPackageIndexLoader,
+    private resolveFallbackPackage: typeof resolveExactPackage = resolveExactPackage,
   ) {
     this.bundler = bundler;
   }
@@ -107,7 +144,7 @@ export class ModuleRegistry {
   // Load the bundled-package index once from the mounted zip. Never throws: a
   // missing/unreadable/malformed index just means "no bundled packages" and every
   // dependency resolves live from the CDN exactly as before.
-  private async ensureBundledIndex(): Promise<Map<string, string> | null> {
+  private async ensureBundledIndex(): Promise<BundledIndex | null> {
     if (this.bundledIndex !== undefined) return this.bundledIndex;
     try {
       this.bundledIndex = parseBundledIndex(await this.bundler.fs.readFileAsync(bundledIndexPath()));
@@ -121,7 +158,7 @@ export class ModuleRegistry {
   // else null (→ live CDN fetch). A read/decode failure falls back to the CDN too,
   // so a corrupt bundle degrades to the old path rather than breaking the boot.
   private async _fetchBundledModule(name: string, version: string): Promise<ICDNModule | null> {
-    const relPath = (await this.ensureBundledIndex())?.get(`${name}@${version}`);
+    const relPath = (await this.ensureBundledIndex())?.packages.get(`${name}@${version}`);
     if (!relPath) return null;
     try {
       const path = bundledPackagePath(relPath);
@@ -137,17 +174,90 @@ export class ModuleRegistry {
     }
   }
 
+  /** The host's hashes, from the register-frame handshake. */
+  setHostHashes(hashes: SdkIntegrity | undefined): void {
+    this.hostHashes = hashes;
+  }
+
+  /** Test seam, like the esm.sh ones below. */
+  setPinnedFetcher(fetcher: PinnedFetcher): void {
+    this.pinnedFetcher = fetcher;
+  }
+
+  /** Throw if any package's bytes did not match the host's hashes. Asked before evaluation. */
+  assertIntegrity(): void {
+    if (this.integrityFailure) throw this.integrityFailure;
+  }
+
+  /** A checked read of one file, or undefined when the host has no hashes for the package. */
+  readPinned(name: string, rel: string): Promise<string> | undefined {
+    const read = this.pinnedPackages.get(name)?.read(rel);
+    read?.catch((err) => this.noteIntegrityFailure(err));
+    return read;
+  }
+
+  private noteIntegrityFailure(err: unknown): void {
+    if (!(err instanceof PackageIntegrityError) || this.integrityFailure) return;
+    this.integrityFailure = err;
+    console.warn(`[security] sdk-integrity:mismatch ${err.packageName}`, { mismatches: [err.file], missing: [] });
+  }
+
+  /** Load a package the host has hashes for, or return null when it has none. */
+  private async _fetchPinnedPackage(name: string, version: string): Promise<NodeModule | null> {
+    const hashes = pinnedHashesFor(this.hostHashes, name, version);
+    if (!hashes) return null;
+    const pinned = new PinnedPackage(name, version, hashes, this.pinnedFetcher);
+    let module: ICDNModule;
+    try {
+      module = await pinned.load(await this.readPinnedZipCopy(name, version));
+    } catch (err) {
+      this.noteIntegrityFailure(err);
+      throw err;
+    }
+    this.pinnedPackages.set(name, pinned);
+    const nodeModule = new NodeModule(name, version, module.f, module.m);
+    this.modules.set(name, nodeModule);
+    logger.debug('loaded package against the host hashes', name, version);
+    return nodeModule;
+  }
+
+  private async readPinnedZipCopy(name: string, version: string): Promise<Uint8Array | null> {
+    const relPath = (await this.ensureBundledIndex())?.pinned.get(`${name}@${version}`);
+    if (!relPath) return null;
+    const path = bundledPackagePath(relPath);
+    try {
+      const bytes = await this.bundler.fs.readBytesAsync(path);
+      this.bundler.fs.releaseBytes(path);
+      return bytes;
+    } catch {
+      throw new PackageIntegrityError(name, version, 'zip copy');
+    }
+  }
+
   async fetchManifest(
     deps: DepMap,
     shouldFilterBuildDeps = true,
     lockset?: LocksetSection,
     echo?: LocksetEchoContext,
+    /** The Git libraries whose mount arrived, not all that the app declares. */
+    mountedLibraries: ReadonlySet<string> = new Set(),
   ): Promise<void> {
+    this.mountedLibraries = mountedLibraries;
     if (shouldFilterBuildDeps) {
       deps = filterBuildDeps(deps);
     }
 
-    const sortedDeps = sortObj(deps);
+    // IR-299: a refused name is not asked for at all. Left in, it would look like a package the
+    // CDN dropped, and the esm.sh fallback or the deferred-failure stub would register it.
+    const sortedDeps = sortObj(
+      Object.fromEntries(
+        Object.entries(deps).filter(([name]) => {
+          if (mayRegister(name)) return true;
+          if (!Object.hasOwn(SELF_HOST_BASES, name)) logger.warn(`Ignoring "${name}": not a package name`);
+          return false;
+        }),
+      ),
+    );
     this.requestedDeps = sortedDeps;
 
     // A sidecar lockset (PRETRANSPILED_ARTIFACTS_SPEC §5.4) replaces the
@@ -158,6 +268,8 @@ export class ModuleRegistry {
     // R3-844: with an echo context (a git-library consumer), the match runs
     // against the PRE-strip map the CLI mirrors — see `depMapsEchoMatch`.
     let resolvedFromLockset = false;
+    const covered = (name: string, version: string): boolean =>
+      pinnedHashesFor(this.hostHashes, name, version) !== undefined;
     if (lockset) {
       if (depMapsEchoMatch(sortedDeps, lockset, echo)) {
         // The echo matches the INPUT, but a lockset could still inject extra
@@ -171,17 +283,7 @@ export class ModuleRegistry {
           // into the boot. Live resolution re-pins and retries instead.
           if (findUnrequestedPrereleases(sortedDeps, lockset.resolved).length === 0) {
             logger.debug('Using sidecar lockset, skipping dep_tree resolution', lockset.resolved);
-            // R3-844: git-form names resolve from the MOUNT, never the lockset
-            // (the runtime stripped them from its own input; a resolved entry
-            // under one — the CLI's gap-filler can produce one — would have
-            // preloadModules fetch a package the mount already provides). A git
-            // name the preset's AUGMENTATION re-introduced into the runtime's
-            // input (an app git-pinning core-js, say) is KEPT: the runtime still
-            // requests it, and dropping it would fail the completeness assert
-            // below on a package.json that boots fine live.
-            this.manifest = echo?.gitNames.size
-              ? lockset.resolved.filter((r) => !(echo.gitNames.has(r.n) && !(r.n in sortedDeps)))
-              : lockset.resolved;
+            this.manifest = lockset.resolved;
             resolvedFromLockset = true;
           } else {
             logger.warn('Sidecar lockset carries a prerelease no requested range asked for; resolving live');
@@ -205,9 +307,32 @@ export class ModuleRegistry {
 
     if (!resolvedFromLockset) {
       logger.debug('Fetching manifest', sortedDeps);
-      this.manifest = await this.resolveManifestGuarded(sortedDeps);
+      this.manifest = await this.resolveManifestGuarded(sortedDeps, covered);
       logger.debug('fetched manifest', this.manifest);
     }
+
+    this.manifest = this.manifest.filter(({ n, d }) => {
+      // A name this run asks for is kept, also one that the app takes from Git: the preset's
+      // AUGMENTATION re-introduces a git-pinned core-js, say, and dropping its entry would fail
+      // the completeness assert below on a package.json that boots fine live.
+      if (!Object.hasOwn(sortedDeps, n)) {
+        // IR-299: an entry for a mounted library (an npm package that depends on its published
+        // version brings one) would be registered over the library's own files. Without the
+        // mount, that entry is all there is.
+        if (mountedLibraries.has(n)) return false;
+        // R3-844: a git-form name at the top comes from the app's declaration, which the CLI's
+        // gap-filler answers with the library's own version. npm need not have that.
+        if (d === 0 && echo?.gitNames.has(n)) return false;
+      }
+      if (mayRegister(n)) return true;
+      // A package that depends on the SDK brings an entry for it, which is nothing to report.
+      if (!Object.hasOwn(SELF_HOST_BASES, n)) logger.warn(`Ignoring the resolved entry "${n}": not a package name`);
+      return false;
+    });
+
+    // IR-150: a package asked for at the platform's version resolves to it on both paths,
+    // whatever answered, so nothing can steer the boot to a version without hashes.
+    this.manifest = pinPlatformPackages(sortedDeps, this.manifest, covered);
 
     // Completeness applies to BOTH paths. A package the primary CDN drops is
     // missing whether resolved live OR baked into a sidecar lockset — the CLI
@@ -217,13 +342,16 @@ export class ModuleRegistry {
     // MISSING ones) won't catch it. Register esm.sh fallbacks (no-op when
     // disabled) then guard, so a dropped dep surfaces the clear error rather than
     // a cryptic undefined import — on either path.
-    this.registerEsmFallbacks(sortedDeps);
+    if (await this.registerEsmFallbacks(sortedDeps, covered)) {
+      // A fallback range can now select platform react-dom, pulling in pinned scheduler.
+      this.manifest = pinPlatformPackages(sortedDeps, this.manifest, covered);
+    }
     // R3-1383: a declared package still missing (the fallback is off) is deferred, not
     // thrown. The message is the shared guard's own, so the import fails with the words the
     // boot used to show.
     const resolvedNames = new Set(this.manifest.map((dep) => dep.n));
     for (const [name, range] of Object.entries(sortedDeps)) {
-      if (resolvedNames.has(name)) continue;
+      if (resolvedNames.has(name) || this.deferredFailures.has(name)) continue;
       try {
         assertDependenciesResolved({ [name]: range }, this.manifest);
       } catch (err) {
@@ -272,9 +400,15 @@ export class ModuleRegistry {
    * cannot reduce to a floor (`*`, `latest`, a multi-range) is not re-pinned:
    * that dependency fails loud. A prerelease that survives the retry fails the
    * boot on the same surface `assertDependenciesResolved` uses.
+   *
+   * What the CDN says about a package pinned to the host's version is overruled before the
+   * check, so its answer for one cannot stop the boot (IR-150).
    */
-  private async resolveManifestGuarded(deps: DepMap): Promise<IResolvedDependency[]> {
-    let manifest = await fetchManifest(deps);
+  private async resolveManifestGuarded(
+    deps: DepMap,
+    covered: (name: string, version: string) => boolean,
+  ): Promise<IResolvedDependency[]> {
+    let manifest = pinPlatformPackages(deps, await fetchManifest(deps), covered);
     const offending = findUnrequestedPrereleases(deps, manifest);
     if (offending.length === 0) return manifest;
 
@@ -296,7 +430,7 @@ export class ModuleRegistry {
       );
       retry[entry.n] = floor;
     }
-    manifest = await fetchManifest(retry);
+    manifest = pinPlatformPackages(deps, await fetchManifest(retry), covered);
     const remaining = findUnrequestedPrereleases(retry, manifest);
     if (remaining.length > 0) {
       const list = remaining.map((e) => `"${e.n}"→${e.v}`).join(', ');
@@ -312,15 +446,40 @@ export class ModuleRegistry {
   // For every requested top-level dep the primary CDN silently dropped, register
   // an esm.sh fallback and append a manifest entry so `preloadModules` fetches
   // it. No-op when the fallback is disabled (`esmFallbackLoader === null`).
-  private registerEsmFallbacks(requested: DepMap): void {
-    if (!this.esmFallbackFetcher) return;
+  private async registerEsmFallbacks(
+    requested: DepMap,
+    covered: (name: string, version: string) => boolean,
+  ): Promise<boolean> {
+    if (!this.esmFallbackFetcher) return false;
     const resolved = new Set(this.manifest.map((dep) => dep.n));
+    let selectedPinned = false;
     for (const [name, range] of Object.entries(requested)) {
       if (resolved.has(name)) continue;
-      this.esmFallbacks.set(name, range);
-      this.manifest.push({ n: name, v: range, d: 0 });
+      let version = range;
+      const platform = Object.entries(PLATFORM_PACKAGES).find(([pkg]) => pkg === name)?.[1];
+      if (platform && covered(name, platform.version) && concreteVersion(range) !== range) {
+        try {
+          // Either answer only says which version the range means. If the host has hashes for
+          // it, the checked copy is loaded; if not, it is the app's choice, as it always was.
+          version = await this.resolveFallbackPackage(name, range).then(
+            (resolved) => resolved.version,
+            () => resolveEsmVersion(name, range, this.esmFallbackFetcher!),
+          );
+        } catch (err) {
+          this.deferFailure(name, range, err);
+          continue;
+        }
+        if (covered(name, version)) {
+          this.manifest.push({ n: name, v: version, d: 0 });
+          selectedPinned = true;
+          continue;
+        }
+      }
+      this.esmFallbacks.set(name, version);
+      this.manifest.push({ n: name, v: version, d: 0 });
       logger.warn(`Primary CDN did not resolve "${name}@${range}"; routing through the esm.sh fallback`);
     }
+    return selectedPinned;
   }
 
   async preloadModules(): Promise<void> {
@@ -331,6 +490,7 @@ export class ModuleRegistry {
         return this.fetchNodeModule(dep.n, dep.v);
       }),
     );
+    this.assertIntegrity();
     results.forEach((result, i) => {
       if (result.status === 'fulfilled') return;
       const dep = this.manifest[i];
@@ -412,6 +572,12 @@ export class ModuleRegistry {
   // transpiled entry's bare specifiers so the fixpoint loop picks them up on
   // its next pass exactly like a CDN package's import list.
   private async rescueOneUndeclared(candidate: UndeclaredImport): Promise<boolean> {
+    if (!mayRegister(candidate.name)) return false;
+    const platform = Object.entries(PLATFORM_PACKAGES).find(([name]) => name === candidate.name)?.[1];
+    if (platform && (await this._fetchPinnedPackage(candidate.name, platform.version))) {
+      this.manifest.push({ n: candidate.name, v: platform.version, d: 1 });
+      return true;
+    }
     let mod: NodeModule;
     try {
       mod = await this._fetchEsmFallbackModule(candidate.name, '*');
@@ -442,6 +608,8 @@ export class ModuleRegistry {
   }
 
   private async _fetchModule(name: string, version: string): Promise<NodeModule> {
+    const pinned = await this._fetchPinnedPackage(name, version);
+    if (pinned) return pinned;
     const fallbackRange = this.esmFallbacks.get(name);
     if (fallbackRange !== undefined) {
       return this._fetchEsmFallbackModule(name, fallbackRange);
@@ -462,16 +630,16 @@ export class ModuleRegistry {
   private async _fetchEsmFallbackModule(name: string, range: string): Promise<NodeModule> {
     // Externalize every dependency the bundler can resolve by other means —
     // the CDN-resolved manifest deps and every self-hosted module (the SDK, via
-    // `SELF_HOST_BASES`) — so esm.sh emits bare imports the bundler resolves to
+    // `SELF_HOST_BASES`) and mounted Git library — so esm.sh emits bare imports the bundler resolves to
     // the shared instances (esp. react/react-dom/sdk) instead of bundling
     // duplicates — see esm-fallback.ts. The self-hosted names are the piece that
     // kept the fallback inert for first-party packages: the SDK is deliberately
     // excluded from CDN resolution (it lags npm), so it never appears in the
     // manifest, and esm.sh was bundling its own SDK chunk — which the
     // single-module fallback then refused (R3-566).
-    const externals = [...new Set([...this.manifest.map((d) => d.n), ...Object.keys(SELF_HOST_BASES)])].filter(
-      (n) => n !== name,
-    );
+    const externals = [
+      ...new Set([...this.manifest.map((d) => d.n), ...Object.keys(SELF_HOST_BASES), ...this.mountedLibraries]),
+    ].filter((n) => n !== name);
     const entryUrl = esmFallbackEntryUrl(name, range, externals);
 
     // Every module of the esm.sh graph is transpiled through the SAME chain the
@@ -526,15 +694,7 @@ export class ModuleRegistry {
   async ensureFallbackDeclaredDependency(specifier: string, importer: string): Promise<boolean> {
     const parent = parseNodeModulePath(importer);
     const name = packageNameOf(specifier);
-    if (
-      !parent ||
-      !name ||
-      name.startsWith('.') ||
-      name.includes(':') ||
-      Object.hasOwn(SELF_HOST_BASES, name) ||
-      NODE_SHIMMED_BUILTIN_NAMES.includes(name) ||
-      name === '__node-unsupported'
-    )
+    if (!parent || !name || !mayRegister(name) || name.includes(':') || NODE_SHIMMED_BUILTIN_NAMES.includes(name))
       return false;
     const published = this.fallbackPublishedManifests.get(parent.pkg);
     if (!published) return false;
@@ -559,6 +719,7 @@ export class ModuleRegistry {
       const index = await this.esmFallbackPackageIndexLoader!(name, range);
       // Another loader may have selected this package while metadata was in flight.
       if (this.modules.has(name)) return true;
+      if (await this._fetchPinnedPackage(name, index.version)) return true;
       const files = { ...index.files, 'package.json': { c: index.packageJSON, d: [], t: false } };
       // Publish through the CoW as well: the initial failed resolution may have
       // already copied directory/manifest absence into the writable layer.

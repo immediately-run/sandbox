@@ -11,7 +11,12 @@ import { ModuleRegistry } from '.';
 import { Bundler } from '../bundler';
 import { depMapsEqual, locksetClosureValid, locksetEchoContextFor, validateLockset } from './lockset';
 import { CDN_VERSION, fetchManifest } from './module-cdn';
-import { computeInputDepMap, PLATFORM_CORE_JS_VERSION, rootRuntimeDependencies } from '@immediately-run/transpiler';
+import {
+  computeInputDepMap,
+  PLATFORM_CORE_JS_VERSION,
+  PLATFORM_PACKAGES,
+  rootRuntimeDependencies,
+} from '@immediately-run/transpiler';
 
 jest.mock('./module-cdn', () => ({
   ...jest.requireActual('./module-cdn'),
@@ -27,8 +32,8 @@ const mockedFetchManifest = fetchManifest as jest.MockedFunction<typeof fetchMan
 const RESOLVED = [
   { n: 'core-js', v: PLATFORM_CORE_JS_VERSION, d: 0 },
   { n: 'react', v: '18.3.1', d: 0 },
-  { n: 'react-error-boundary', v: '6.1.0', d: 0 },
-  { n: 'react-refresh', v: '0.11.0', d: 0 },
+  { n: 'react-error-boundary', v: PLATFORM_PACKAGES['react-error-boundary'].version, d: 0 },
+  { n: 'react-refresh', v: PLATFORM_PACKAGES['react-refresh'].version, d: 0 },
   { n: 'scheduler', v: '0.23.0', d: 1 },
 ];
 
@@ -37,8 +42,8 @@ const RESOLVED = [
 const DEPS = {
   'core-js': PLATFORM_CORE_JS_VERSION,
   react: '^18.2.0',
-  'react-error-boundary': '^6.1.0',
-  'react-refresh': '^0.11.0',
+  'react-error-boundary': PLATFORM_PACKAGES['react-error-boundary'].version,
+  'react-refresh': PLATFORM_PACKAGES['react-refresh'].version,
 };
 
 const lockset = (overrides: Record<string, unknown> = {}) => ({
@@ -116,6 +121,36 @@ describe('ModuleRegistry.fetchManifest with a lockset', () => {
     expect(r.manifest).toEqual(RESOLVED);
     expect(mockedFetchManifest).not.toHaveBeenCalled();
   });
+
+  it.each(['the lockset', 'the live answer'])(
+    'IR-150: drops an entry that is not a package name from %s',
+    async (source) => {
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      const names = [
+        ...['react/cjs', '@babel/runtime/helpers', 'react/', '../react', '', '..', '@babel/..'],
+        ...['node_modules', '@immediately-run/node_modules', '__csb_runtimes', '_x', '.x'],
+      ];
+      const hostile = [...names, '@immediately-run/sdk'].map((n) => ({ n, v: '1.0.0', d: 1 }));
+      const resolved = [
+        ...RESOLVED,
+        ...['@babel/runtime', '@immediately-run/mdx-plugins', 'JSONStream', 'lodash._root', '@node_modules/x'].map(
+          (n) => ({ n, v: '7.0.0', d: 1 }),
+        ),
+      ];
+      const r = registry();
+      if (source === 'the lockset') {
+        await r.fetchManifest({ ...DEPS }, true, lockset({ resolved: [...hostile, ...resolved] }));
+        expect(mockedFetchManifest).not.toHaveBeenCalled();
+      } else {
+        mockedFetchManifest.mockResolvedValue([...hostile, ...resolved]);
+        await r.fetchManifest({ ...DEPS });
+      }
+      expect(r.manifest).toEqual(resolved);
+      // Not for the SDK: a package that depends on it brings that entry.
+      expect(warn.mock.calls.map(([message]) => /entry "(.*)"/.exec(message)?.[1])).toEqual(names);
+      warn.mockRestore();
+    },
+  );
 
   it('matches against the post-filter DepMap (build deps stripped)', async () => {
     const r = registry();
@@ -228,6 +263,18 @@ describe("R3-844 — a git-library consumer's lockset applies (echo parity)", ()
     expect(r.manifest).toEqual(RESOLVED);
   });
 
+  it("an entry that an npm package's dependency brought goes only if the library is mounted (IR-299)", async () => {
+    const transitive = { n: GIT_NAME, v: '0.3.0', d: 1 };
+    const ls = lockset({ dependencies: { ...cliEcho }, resolved: [...RESOLVED, transitive] });
+    const manifestWith = async (mounted: string[]) => {
+      const r = registry();
+      await r.fetchManifest({ ...strippedInput }, true, ls as never, ctx, new Set(mounted));
+      return r.manifest;
+    };
+    expect(await manifestWith([])).toEqual([...RESOLVED, transitive]);
+    expect(await manifestWith([GIT_NAME])).toEqual(RESOLVED);
+  });
+
   it('a git-pinned AUGMENTED name is kept in the manifest — the runtime still requests it (round-1 blocking)', async () => {
     // An app git-pins core-js (a fork). Augmentation overwrites the value on
     // BOTH sides (echo and runtime input get PLATFORM_CORE_JS_VERSION), so the echo matches and
@@ -243,9 +290,10 @@ describe("R3-844 — a git-library consumer's lockset applies (echo parity)", ()
     const forkInput = Object.fromEntries(
       Object.entries(forkCtx.echoMap).filter(([n]) => !forkCtx.gitNames.has(n) || n === 'core-js'),
     );
-    const r = registry();
+    // Without the esm.sh fallback, which would put a dropped name back.
+    const r = new ModuleRegistry({} as Bundler, null);
     const ls = lockset({ dependencies: { ...forkCtx.echoMap } });
-    await r.fetchManifest({ ...forkInput }, true, ls as never, forkCtx);
+    await r.fetchManifest({ ...forkInput }, true, ls as never, forkCtx, new Set(['core-js']));
     expect(mockedFetchManifest).not.toHaveBeenCalled();
     expect(r.manifest.map((d) => d.n)).toContain('core-js');
   });

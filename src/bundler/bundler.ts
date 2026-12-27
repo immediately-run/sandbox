@@ -15,7 +15,7 @@ import type { IDisposable } from '../utils/Disposable';
 import { APP_ROOT, MANIFEST_SIDECAR_PATH, underAppRoot } from '../fsLayout';
 import { browserExcludedPackages, isTransformable, rootRuntimeDependencies } from '@immediately-run/transpiler';
 import { ArtifactStore, type MdxMetadataAdditive, type SeedResult } from './artifacts/artifactStore';
-import { formatStampMismatch } from './artifacts/artifactIndex';
+import { describeStampMismatch, formatStampMismatch } from './artifacts/artifactIndex';
 import { SELFHOST_INDEX_PATH } from '@immediately-run/platform-constants';
 import { parseSelfHostIndex, selfHostEntry, type SelfHostIndex } from './artifacts/selfHostIndex';
 import { getEmbeddedToolchain } from './artifacts/embeddedToolchain';
@@ -52,26 +52,19 @@ import { collectLocalEntrySideEffects } from './sideEffectImports';
 import { classifyDeclaredEntry } from './entryPoint';
 import { Module } from './module/Module';
 import { CRYPTO_MODULE_CODE, NODE_SHIMMED_BUILTIN_NAMES, UNSUPPORTED_BUILTIN_MODULE_CODE } from './shims';
+import { isUnavailableAsset } from './transforms/asset/unavailable';
 import { Preset } from './presets/Preset';
 import { getPreset } from './presets/registry';
 import { emitPerfMarker } from './perfMarkers';
 import { SELF_HOST_BASES } from './moduleOrigins';
-import { sdkPeerDependencies } from './selfHostPeers';
+import { alignReactPeers, sdkPeerDependencies } from './selfHostPeers';
 import { retryFetch, registerImmutableUrlPrefix } from '../utils/fetch';
 import { basename, dirname } from '../utils/path';
-import { FrontmatterParseResult, parseFrontmatter } from '@immediately-run/transpiler';
+import type { FrontmatterParseResult } from '@immediately-run/transpiler';
+import { deriveFrontmatter } from './frontmatterRow';
 import { withHeadings } from './headings';
 import { isFrontmatterSource } from './frontmatterSource';
-import {
-  bindContext,
-  CopyOnWrite,
-  InMemory,
-  mount,
-  mounts,
-  umount,
-  resolveMountConfig,
-  fs as zenfs,
-} from '@zenfs/core';
+import { bindContext, CopyOnWrite, InMemory, mounts, resolveMountConfig, fs as zenfs } from '@zenfs/core';
 
 export type TransformationQueue = NamedPromiseQueue<Module>;
 export type MetadataChange = {
@@ -121,6 +114,12 @@ function reportSeedDiagnostics(seed: MdxMetadataAdditive): void {
   for (const { root, reason } of seed.unusableRoots) {
     logger.warn(`MDX metadata sidecar unusable (${reason}) for root ${root} — its entries are not seeded.`);
   }
+  for (const { root, mismatch } of seed.staleRoots) {
+    logger.warn(
+      `MDX metadata sidecar cannot be tied to this toolchain (${describeStampMismatch(mismatch)}) for root ${root} ` +
+        '— its entries are not seeded.',
+    );
+  }
   // Two roots claiming one key means one NESTS inside the other. The OWNING root — the
   // innermost, the same one `consult` serves the bytes from — keeps it whatever order they
   // registered in; name the entries that lost, which are the non-owning root's.
@@ -141,7 +140,7 @@ function reportSeedDiagnostics(seed: MdxMetadataAdditive): void {
 // constant's name, an equals sign and a quoted literal in this file: keep the
 // declaration below a single-quoted literal, and never write that shape anywhere else
 // in this file (a comment included).
-export const DEFAULT_SDK_VERSION = '0.96.0';
+export const DEFAULT_SDK_VERSION = '0.102.0';
 
 // Oldest version each self-hosted module may pin (SDK_PACKAGING_SPEC §5.1(b)).
 // Pins below the floor fail closed at resolve time with a clear error rather than
@@ -213,7 +212,8 @@ interface IBundlerOpts {
 export const extractMetadata = (file: ISandboxFile): FrontmatterParseResult | null => {
   if (isFrontmatterSource(file.path)) {
     try {
-      const parseResult = parseFrontmatter(file.code);
+      const parseResult = deriveFrontmatter(file.code);
+      if (parseResult.rejected) console.warn(`Error parsing metadata for ${file.path}`, parseResult.rejected);
       if (Object.keys(parseResult.data).length > 0) {
         // The empty-frontmatter drop is part of the envelope contract — an entry
         // with no frontmatter stays unindexed, so it contributes no headings row
@@ -492,16 +492,12 @@ export class Bundler {
       readable: new RegistryFS(this.moduleRegistry, this.registryFetcher),
       writable: { backend: InMemory, label: 'node_modules-writable' },
     });
-    // Lazy immutable package reads must not copy files into the CoW merely to
-    // update atime. Concurrent readers otherwise race in ZenFS copyForWrite
-    // (EEXIST), and a read-up manifest can outlive a registry metadata update.
-    nodeModulesFs.attributes.set('no_atime');
     await this.materializeMountPoint('/node_modules');
-    mount('/node_modules', nodeModulesFs);
+    this.fs.readOnlyMounts.mount('/node_modules', nodeModulesFs);
 
     const transpiledFs = await resolveMountConfig({ backend: InMemory, label: 'transpiled' });
     await this.materializeMountPoint('/transpiled');
-    mount('/transpiled', transpiledFs);
+    this.fs.readOnlyMounts.mount('/transpiled', transpiledFs);
 
     // The resolver's empty-module shim (EMPTY_SHIM = '/empty.js', resolver/utils)
     // needs a real file to read. It lives on the root tmpfs (not a mount), written
@@ -711,7 +707,7 @@ export class Bundler {
       browserExcluded.size
         ? Object.fromEntries(Object.entries(deps).filter(([name]) => !browserExcluded.has(name)))
         : deps;
-    let dependencies = withoutExcluded({ ...sdkPeers, ...rootDependencies });
+    let dependencies = withoutExcluded({ ...alignReactPeers(sdkPeers, rootDependencies), ...rootDependencies });
     if (Object.keys(dependencies).length > 0) {
       // R3-844: the lockset echo the CLI writes mirrors the PRE-strip input —
       // `computeInputDepMap` over the root runtime deps, git-form entries
@@ -743,10 +739,10 @@ export class Bundler {
       // R3-293: a mounted git library brings its OWN dependencies. npm would have installed
       // them beside it; the mount path has no such step, so without this the first import
       // that reaches into the library dies on a package the APP never had a reason to
-      // declare. Added AFTER the strip (so a library cannot re-introduce a name that
-      // resolves from a mount or the self-host) and BEFORE the preset augmentation (so they
-      // get the same react/core-js treatment every other dependency does). App-wins on a
-      // clash — see `libraryContributedDependencies`.
+      // declare. Added AFTER the strip and BEFORE the preset augmentation (so they get the same
+      // react/core-js treatment every other dependency does). App-wins on a clash, and a
+      // mounted library wins over another one's declaration — see
+      // `libraryContributedDependencies`.
       const contributed = this.libraryContributedDependencies(dependencies, implicitPeerNames);
       if (Object.keys(contributed).length) {
         dependencies = { ...contributed, ...dependencies };
@@ -757,7 +753,13 @@ export class Bundler {
         ),
       );
 
-      await this.moduleRegistry.fetchManifest(dependencies, true, await this.readSidecarLockset(), locksetEcho);
+      await this.moduleRegistry.fetchManifest(
+        dependencies,
+        true,
+        await this.readSidecarLockset(),
+        locksetEcho,
+        new Set(this.gitLibraryDependencies.keys()),
+      );
 
       // Load all modules
       await this.moduleRegistry.preloadModules();
@@ -886,6 +888,15 @@ export class Bundler {
     }
   }
 
+  /** The text of a module. An asset this reader can't have has none: the asset transformer reads the
+   *  bytes itself, and decides there what the import gives. */
+  private readModuleSource(path: string): Promise<string> {
+    return this.fs.readFileAsync(path).catch((cause) => {
+      if (isUnavailableAsset(path, cause)) return '';
+      throw cause;
+    });
+  }
+
   private async _transformModule(path: string): Promise<Module> {
     let module = this.modules.get(path);
     if (module) {
@@ -895,7 +906,7 @@ export class Bundler {
         // compilation got reset, we re-read the source to ensure it's the latest version.
         // reset happens mostly when we receive changes from the editor, so this ensures we actually output the changes...
         try {
-          module.source = await this.fs.readFileAsync(path);
+          module.source = await this.readModuleSource(path);
         } catch (cause) {
           throw new BundlerError(
             `Failed to re-read source for "${path}" — its source could not be read ` +
@@ -931,7 +942,7 @@ export class Bundler {
       // "has not been transpiled" thrown much later at require()/evaluate time.
       let content: string;
       try {
-        content = await this.fs.readFileAsync(path);
+        content = await this.readModuleSource(path);
       } catch (cause) {
         throw new BundlerError(
           `Failed to load source for "${path}" — its source could not be read, so it ` +
@@ -1013,6 +1024,10 @@ export class Bundler {
     reportSeedDiagnostics(seed);
   }
 
+  // Adoption bypasses _transformModule, so these modules have resolved edges
+  // but have not scheduled their dependencies. Follow them only when reached.
+  private readonly adoptedModules = new WeakSet<Module>();
+
   /**
    * Replace already-registered-but-uncompiled modules with their seeded artifacts.
    *
@@ -1036,6 +1051,7 @@ export class Bundler {
       const seeded = new Module(path, hit.content, true, this);
       this.modules.set(path, seeded);
       await Promise.all(hit.deps.map((dep) => seeded.addDependency(dep)));
+      this.adoptedModules.add(seeded);
     }
   }
 
@@ -1123,6 +1139,19 @@ export class Bundler {
     });
   }
 
+  /** Both the boot entry and a dynamic import can reach an adopted SDK module
+   * whose imports have yet to enter the transform queue. */
+  async compileModuleGraph(path: string): Promise<Module> {
+    try {
+      const entry = await this.transformModule(path);
+      await this.moduleFinishedPromise(path);
+      return entry;
+    } finally {
+      // A refused file reads as absent, so name the refusal, not the import that missed it.
+      this.moduleRegistry.assertIntegrity();
+    }
+  }
+
   async moduleFinishedPromise(id: string, moduleIds: Set<string> = new Set()): Promise<any> {
     if (moduleIds.has(id)) return;
 
@@ -1155,6 +1184,11 @@ export class Bundler {
     for (const dep of asset.dependencies) {
       if (!moduleIds.has(dep)) {
         try {
+          // A cached SDK module can import an npm file (React, core-js) that
+          // only exists on disk. Use the normal queue and integrity checks.
+          if (this.adoptedModules.has(asset) && !this.modules.get(dep)?.isCompiled) {
+            await this.transformModule(dep);
+          }
           await this.moduleFinishedPromise(dep, moduleIds);
         } catch (err) {
           logger.debug(`Failed awaiting transpilation ${dep} required by ${id}`);
@@ -1388,7 +1422,7 @@ export class Bundler {
     for (const target of targets) {
       if (!this.gitLibraryAliases.has(target)) continue;
       try {
-        umount(target);
+        this.fs.readOnlyMounts.umount(target);
       } catch {
         /* already gone — fine */
       }
@@ -1426,8 +1460,7 @@ export class Bundler {
    * — which is why `addRoot` still runs. The artifact win of R3-290 is preserved; it simply
    * arrives through the consult rather than through adoption.
    *
-   * Read-only comes for free: the aliased fs is the host's `ro` mount, so a write into a
-   * library rejects at the same boundary it always did.
+   * The alias is read-only to the app, as all of `/node_modules` is (`readOnlyMounts.ts`).
    *
    * Idempotent: re-registering re-points the alias at the current mount.
    */
@@ -1447,16 +1480,16 @@ export class Bundler {
     // before the mount, or the mkdir lands inside the mounted library instead.
     const parent = target.slice(0, target.lastIndexOf('/'));
     try {
-      await zenfs.promises.mkdir(parent, { recursive: true });
+      await this.fs.readOnlyMounts.behind(parent)?.mkdir();
     } catch {
       /* already there — fine */
     }
     try {
-      umount(target);
+      this.fs.readOnlyMounts.umount(target);
     } catch {
       /* not previously aliased — fine */
     }
-    mount(target, libFs);
+    this.fs.readOnlyMounts.mount(target, libFs);
     this.gitLibraryAliases.add(target);
     await this.captureGitLibraryDependencies(moduleName, target);
     // The library's cache zip carries its own pre-transpiled artifacts + manifest sidecar,
@@ -1534,6 +1567,9 @@ export class Bundler {
    * for something else and got yours" is exactly the kind of thing that surfaces later as
    * a mystery. A name in `implicitPeerNames` came from the vendored SDK's peers, not the
    * app's manifest (R3-1318), and the warning says so.
+   *
+   * A name that a mounted library provides is not contributed, or the CDN's copy would replace
+   * the mount (IR-299). One whose mount did not arrive is, so that something provides it.
    */
   private libraryContributedDependencies(
     appDependencies: Record<string, string>,
@@ -1550,6 +1586,10 @@ export class Bundler {
                 `${name}@${appDependencies[name]}, which wins (one flat dependency closure).`,
             );
           }
+          continue;
+        }
+        if (this.gitLibraryDependencies.has(name)) {
+          logger.warn(`Git-library '${libName}' asks for ${name}@${range}; the mounted Git library ${name} wins.`);
           continue;
         }
         const existing = contributed[name];
@@ -1653,6 +1693,7 @@ export class Bundler {
    *  before the initial compile. Undefined → verification skipped (not wired). */
   setSdkIntegrity(integrity: SdkIntegrity | undefined): void {
     this.sdkIntegrity = integrity;
+    this.moduleRegistry.setHostHashes(integrity);
   }
 
   /** The §5.2 dirty set, set from IInitConfig before the initial compile.
@@ -1859,10 +1900,11 @@ export class Bundler {
       // fall through to the live walk
     } else if (seed.unusable) {
       // R3-275c: the sidecar exists but this reader cannot interpret it (unknown
-      // `schemaVersion`, unparseable JSON, a non-object `files`). It is a CACHE over
-      // the live walk, so a damaged one must cost the repo its speed, never its
-      // frontmatter — the old code seeded an empty store and returned, leaving every
-      // clean `.mdx` with no metadata and nothing anywhere saying why.
+      // `schemaVersion`, unparseable JSON, a non-object `files`) or has no readable manifest
+      // to check its rows against (IR-261). It is a CACHE over the live walk, so a damaged
+      // one must cost the repo its speed, never its frontmatter — the old code seeded an
+      // empty store and returned, leaving every clean `.mdx` with no metadata and nothing
+      // anywhere saying why.
       //
       // Deliberately NOT `artifact-distrust`, unlike the writable-layer path above:
       // that message tells the parent to persist a distrust mark for this (repo,
@@ -1870,6 +1912,14 @@ export class Bundler {
       // commit clears it. A malformed sidecar is a build-output defect, not evidence of
       // tampering, and there is no reason to take the transpiled artifacts down with it.
       logger.warn(`MDX metadata sidecar unusable (${seed.unusable}) — live-scanning frontmatter instead.`);
+      // fall through to the live walk
+    } else if (seed.staleToolchain) {
+      // R3-1354: an old CLI's sidecar can hold rows this parser would not write. Like an
+      // unusable one, it is a cache to skip and no sign of tampering.
+      logger.warn(
+        `MDX metadata sidecar cannot be tied to this toolchain (${describeStampMismatch(seed.staleToolchain)}) ` +
+          '— live-scanning frontmatter instead.',
+      );
       // fall through to the live walk
     } else if (seed.present) {
       // Modified sources re-scan live (cache==live under edits); the rest is covered.
@@ -2113,12 +2163,31 @@ export class Bundler {
     }
 
     if (changedFiles.length) {
+      // A changed path that is no longer a file was DELETED. Re-transforming it can
+      // only fail ("Failed to re-read source … usually a failed fetch", from a
+      // transform nothing awaits), so it leaves the graph instead, and the modules
+      // that imported it are re-transformed in its place: while they still import it
+      // they fail with the honest "Cannot find module <deleted> from <importer>", and
+      // once they are rewritten without the import they compile clean.
+      const toRetransform = new Set<string>();
+      for (const changedFile of changedFiles) {
+        if (!this.getModule(changedFile)) continue;
+        if (await this.fs.isFileAsync(changedFile)) {
+          toRetransform.add(changedFile);
+          continue;
+        }
+        this.modules.delete(changedFile);
+        for (const importer of this.getInitiators(changedFile)) {
+          if (importer !== changedFile && this.getModule(importer)) toRetransform.add(importer);
+        }
+        this.initiators.delete(changedFile);
+      }
       const promises = [];
-      for (let changedFile of changedFiles) {
-        const module = this.getModule(changedFile);
+      for (const path of toRetransform) {
+        const module = this.getModule(path);
         if (module) {
           module.resetCompilation();
-          promises.push(this.transformModule(changedFile));
+          promises.push(this.transformModule(path));
         }
       }
       await Promise.all(promises);
@@ -2226,6 +2295,12 @@ export class Bundler {
         // eslint-disable-next-line no-console
         console.info(formatStampMismatch(root, mismatch));
       }
+      // IR-261: an unreadable manifest skips a root's whole payload too, for no reason the
+      // count line shows.
+      for (const root of seedResult.unreadableManifests ?? []) {
+        // eslint-disable-next-line no-console
+        console.info(`[ir-artifacts] ${root}: its manifest cannot be read, so its modules are live-transpiled`);
+      }
       // R3-1343: library-root entries skipped for want of a `library` variant in the
       // zip (every zip built before the opt-in flag existed). Those modules
       // live-transpile — a cache miss, not a failure — but without this line
@@ -2254,8 +2329,7 @@ export class Bundler {
     logger.debug('Resolved entrypoint:', resolvedEntryPoint);
 
     // Transform entrypoint and deps
-    const entryModule = await this.transformModule(resolvedEntryPoint);
-    await this.moduleFinishedPromise(resolvedEntryPoint);
+    const entryModule = await this.compileModuleGraph(resolvedEntryPoint);
     logger.debug('Bundling finished, manifest:');
     logger.debug(this.modules);
 
@@ -2322,6 +2396,9 @@ export class Bundler {
     // ir.transpile (R3-46): the babel transform pass is complete and the compiled
     // module graph has been forwarded. moduleCount is the size of that graph.
     emitPerfMarker(this.messageBus, 'ir.transpile', { moduleCount: this.modules.size });
+
+    // Side-effect imports and the runtimes load after the entry's own check.
+    this.moduleRegistry.assertIntegrity();
 
     return () => {
       // Evaluate

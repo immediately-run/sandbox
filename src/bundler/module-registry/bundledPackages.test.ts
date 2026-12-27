@@ -60,7 +60,7 @@ beforeEach(() => {
 describe('parseBundledIndex', () => {
   it('maps name@version → in-zip path', () => {
     const map = parseBundledIndex(indexJson([{ n: 'react', v: '18.3.1', path: 'react.msgpack' }]));
-    expect(map?.get('react@18.3.1')).toBe('react.msgpack');
+    expect(map?.packages.get('react@18.3.1')).toBe('react.msgpack');
   });
 
   it.each([
@@ -74,8 +74,8 @@ describe('parseBundledIndex', () => {
     const map = parseBundledIndex(
       JSON.stringify({ packages: [{ n: 'ok', v: '1.0.0', path: 'ok.msgpack' }, { n: 'bad' }] }),
     );
-    expect(map?.size).toBe(1);
-    expect(map?.get('ok@1.0.0')).toBe('ok.msgpack');
+    expect(map?.packages.size).toBe(1);
+    expect(map?.packages.get('ok@1.0.0')).toBe('ok.msgpack');
   });
 });
 

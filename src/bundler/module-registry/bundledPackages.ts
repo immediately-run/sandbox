@@ -23,6 +23,15 @@ export const bundledIndexPath = (): string => underAppRoot(`/${BUNDLED_PACKAGES_
 /** App-rooted path of a bundled package file, given its index `path` (filename). */
 export const bundledPackagePath = (relPath: string): string => underAppRoot(`/${BUNDLED_PACKAGES_DIR}/${relPath}`);
 
+/** The index of an app zip's packages, each keyed `name@version` → in-zip filename. */
+export interface BundledIndex {
+  /** The CDN's own form, as msgpack. */
+  packages: Map<string, string>;
+  /** npm's own bytes of the packages the host has hashes for (IR-150): a JSON file map, or
+   *  the tarball. A separate list, so a frame that predates it does not read them as `packages`. */
+  pinned: Map<string, string>;
+}
+
 interface BundledIndexEntry {
   n: string;
   v: string;
@@ -31,22 +40,26 @@ interface BundledIndexEntry {
 }
 
 /**
- * Parse + validate the bundled-package index. Returns a Map keyed by
- * `name@version` → in-zip filename, or `null` if the payload is absent/malformed
+ * Parse + validate the bundled-package index. Returns `null` if the payload is absent/malformed
  * (the caller then resolves that package live from the CDN — bundling is a pure
  * accelerator, never a correctness dependency).
  */
-export const parseBundledIndex = (raw: string): Map<string, string> | null => {
+export const parseBundledIndex = (raw: string): BundledIndex | null => {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
     return null;
   }
-  const idx = parsed as { packages?: unknown };
+  const idx = parsed as { packages?: unknown; pinned?: unknown };
   if (!idx || !Array.isArray(idx.packages)) return null;
+  return { packages: indexEntries(idx.packages), pinned: indexEntries(idx.pinned) };
+};
+
+const indexEntries = (entries: unknown): Map<string, string> => {
   const map = new Map<string, string>();
-  for (const e of idx.packages as Partial<BundledIndexEntry>[]) {
+  if (!Array.isArray(entries)) return map;
+  for (const e of entries as Partial<BundledIndexEntry>[]) {
     if (e && typeof e.n === 'string' && typeof e.v === 'string' && typeof e.path === 'string') {
       map.set(`${e.n}@${e.v}`, e.path);
     }

@@ -42,7 +42,7 @@ if (!globalThis.TextDecoder) {
 // future jest that ships its own fetch wins.
 if (!globalThis.fetch) {
   const realGlobal = process.constructor.constructor('return globalThis')();
-  for (const name of ['Response', 'Request', 'Headers', 'Blob', 'FormData']) {
+  for (const name of ['Response', 'Request', 'Headers', 'Blob', 'FormData', 'DecompressionStream']) {
     if (!globalThis[name] && realGlobal[name]) {
       globalThis[name] = realGlobal[name];
     }
