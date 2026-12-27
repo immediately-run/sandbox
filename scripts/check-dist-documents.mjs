@@ -60,7 +60,6 @@ const entryScript = (html) => {
   return m ? m[1] : null;
 };
 
-/**
 /** The attribute of the stub that `m3.html` puts in place of `RTCPeerConnection`. */
 const WEBRTC_STUB = 'data-m3-webrtc-stub';
 

@@ -41,6 +41,9 @@
       });
     </script>
     <script>
+      // Strict, because V8 hands the `this` of a sloppy function to whoever reads the stack, and
+      // here that would give a job the observer below, to stop it.
+      'use strict';
       // Closes what the policy above cannot. WebRTC sends packets to any host a page names, no
       // policy directive governs it, and a browser that does not know the `Connection-Allowlist`
       // header is not stopped by it.

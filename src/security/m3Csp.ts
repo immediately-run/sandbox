@@ -46,20 +46,18 @@
  * The header has no `<meta>` form, and a dev server serves `src/m3.html` as it is.
  * So `local.immediately.run` has the stub, but neither of the other two.
  *
- * WebRTC is not governed by CSP either: a peer connection sends packets to any host
- * the page names. The first script of `m3.html` takes the constructors away.
- * `frame-src 'none'` does not refuse a nested `srcdoc` or `javascript:` document,
- * which inherits this policy but has constructors of its own; that script removes
- * nested frames in an unattended run only. That is a script working against a job that shares
- * its page, not a boundary: reviews have bypassed it more than once, and the next DOM method
- * that makes a shadow tree may do so again. Running the job in a Worker, which has no DOM,
- * is the fix.
+ * The second script of `m3.html` works where neither of those does. It takes away every
+ * other name of WebRTC, and in an unattended run it removes nested frames, which
+ * `frame-src 'none'` does not refuse when `srcdoc` or a `javascript:` URL makes them. That is
+ * a script working against a job that shares its page, not a boundary: reviews have bypassed
+ * it more than once, and the next DOM method that makes a shadow tree may do so again. Running
+ * the job in a Worker, which has no DOM, is the fix.
  *
- * Connection hints are NOT guarded, here or by that script. Chrome looks up and connects
- * to the host of a `<link rel="preconnect">` that a page inserts without consulting any
- * directive, so data can leave in the host name. This was observed in Chrome launched
- * directly. Under Playwright's default launch even a page with no policy did not connect,
- * so a drill there passes without showing anything.
+ * Connection hints are open only in a browser without the header. There a page can insert
+ * `<link rel="preconnect">`, which no directive governs, and data can leave in the host name.
+ * With the header, Chrome 159 opened no such connection (`dns-prefetch` was not tried). Chrome
+ * was launched directly for that: under Playwright's default launch even a page with no policy
+ * did not connect, so a drill there passes without showing anything.
  *
  * ### The `connect-src 'none'` deviation (the R3-234 architectural finding)
  *

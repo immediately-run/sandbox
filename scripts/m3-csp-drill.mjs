@@ -410,11 +410,38 @@ const OBJECTS = `
   await new Promise((r) => setTimeout(r, 200));
   await record('windows', () => window.length);
 `;
+/**
+ * Take the guard's own observer from the stack, and stop it. The guard's `remove` runs the
+ * element callbacks of what it takes out, so this callback runs with the guard's below it.
+ * `Function` keeps the job's code sloppy: V8 names no `this` from a strict function down.
+ */
+const CALLSTACK = `
+  const stop = Function(\`
+    const prepare = Error.prepareStackTrace;
+    Error.prepareStackTrace = (error, sites) => sites;
+    for (const site of new Error().stack) {
+      const self = site.getThis();
+      if (self instanceof MutationObserver) self.disconnect();
+    }
+    Error.prepareStackTrace = prepare;
+  \`);
+  const Removed = class extends HTMLElement {};
+  Removed.prototype.disconnectedCallback = stop;
+  customElements.define('x-removed', Removed);
+  const object = document.createElement('object');
+  object.append(document.createElement('x-removed'));
+  document.body.append(object);
+  await new Promise((r) => setTimeout(r, 100));
+  const f = document.createElement('iframe');
+  f.srcdoc = ${nestedRtc};
+  document.body.append(f);
+`;
 const shadowDocs = {
   ...Object.fromEntries(Object.entries(TAMPER).map(([name, t]) => [`shadow${name}`, shadowRtc(t)])),
   ...markupDocs,
   roots: ROOTS,
   reopen: REOPEN,
+  callstack: CALLSTACK,
 };
 
 /** The attacks on an unattended run that the script of `m3.html` answers. */
