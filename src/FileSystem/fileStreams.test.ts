@@ -1,9 +1,13 @@
 /**
  * IR-317 — an app's write streams, on a mount in memory, because ZenFS's own go wrong on every mount.
  * IR-352 — they close the file that they opened. IR-365 — read streams do too, and a stream that is
- * destroyed keeps the text that was written.
+ * destroyed keeps the text that was written. IR-374 — a read stream takes Node's `end`, and a file that
+ * couldn't be opened is always reported.
  * `hostPort.test.ts` covers the mounts of the host.
  */
+import * as nodeFs from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { ReadableStream, WritableStream } from 'stream/web';
 import { bindContext, configure, InMemory, mounts } from '@zenfs/core';
 
@@ -204,6 +208,88 @@ describe('the file that `createReadStream` opened', () => {
   });
 });
 
+/** What the stream reports until it is closed. */
+const reported = async (stream: Stream | Reader) => {
+  const errors: unknown[] = [];
+  stream.on('error', (error) => errors.push(error));
+  await closed(stream);
+  return errors;
+};
+
+it.each<[string, () => Stream | Reader, string]>([
+  ['createReadStream of a missing file', () => fs.createReadStream('/none.txt'), 'ENOENT'],
+  [
+    'createWriteStream of an existing one with `wx`',
+    () => fs.createWriteStream('/f.txt', { flags: 'wx' } as never),
+    'EEXIST',
+  ],
+])('%s reports the failure once, also if the stream was destroyed first', async (_, create, code) => {
+  for (const isDestroyed of [false, true]) {
+    const stream = create();
+    if (isDestroyed) stream.destroy();
+    await expect(reported(stream)).resolves.toEqual([expect.objectContaining({ code })]);
+  }
+});
+
+it('reports the error that the stream was destroyed with, not that of closing the file', async () => {
+  const touch = jest.spyOn(mounts.get('/')!, 'touch').mockRejectedValue(new Error('no room'));
+  const out = fs.createWriteStream('/f.txt', { flags: 'a' } as never);
+  out.write(NEW, () => out.destroy(new Error('first')));
+  await expect(reported(out)).resolves.toEqual([expect.objectContaining({ message: 'first' })]);
+  touch.mockRestore();
+});
+
+it('reports what the `destroy` that the app gave throws', async () => {
+  const destroy = () => {
+    throw new Error('from the app');
+  };
+  const reader = fs.createReadStream('/f.txt', { destroy } as never);
+  reader.destroy();
+  await expect(reported(reader)).resolves.toEqual([expect.objectContaining({ message: 'from the app' })]);
+});
+
+describe('a read stream returns the same bytes as that of Node', () => {
+  const folder = nodeFs.mkdtempSync(join(tmpdir(), 'file-streams-'));
+  const onDisk = join(folder, 'f.txt');
+  beforeAll(() => nodeFs.writeFileSync(onDisk, 'the good text'));
+  afterAll(() => nodeFs.rmSync(folder, { recursive: true }));
+
+  const read = async (reader: AsyncIterable<unknown>) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of reader) chunks.push(Buffer.from(chunk as Buffer));
+    return Buffer.concat(chunks).toString();
+  };
+
+  it.each([
+    {},
+    { start: 4 },
+    { end: 0 },
+    { end: 5 },
+    { start: 2, end: 5 },
+    { start: 5, end: 5 },
+    { end: 12 },
+    { end: 13 },
+    { end: 100 },
+    { end: Infinity },
+    { start: 9, end: 100 },
+    { start: 13 },
+    { start: 50, end: 100 },
+  ])('with %j', async (range) => {
+    const expected = await read(nodeFs.createReadStream(onDisk, range));
+    expect(await read(fs.createReadStream('/f.txt', range as never))).toBe(expected);
+    const file = await fs.promises.open('/f.txt', 'r');
+    expect(await read(file.createReadStream(range as never))).toBe(expected);
+    await file.close();
+  });
+
+  it('up to the end that the file has when the stream begins', async () => {
+    const file = await fs.promises.open('/f.txt', 'r');
+    await fs.promises.appendFile('/f.txt', ', and more');
+    expect(await read(file.createReadStream({ start: 13, end: 100 } as never))).toBe(', and more');
+    await file.close();
+  });
+});
+
 it('leaves a file from `promises.open` open after its stream has ended', async () => {
   const file = await fs.promises.open('/f.txt', 'r+');
   await end(file.createWriteStream(), 'NEW');
@@ -234,3 +320,21 @@ it.each([undefined, { autoDestroy: false }])(
     expect(await text()).toBe('NEW');
   },
 );
+
+it('`close` on a read stream of a file from `promises.open` closes the stream once, and leaves the file open', async () => {
+  const file = await fs.promises.open('/f.txt', 'r');
+  const reader = file.createReadStream();
+  const onClose = jest.fn();
+  reader.on('close', onClose);
+  await new Promise((resolve) => reader.close(resolve));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(onClose).toHaveBeenCalledTimes(1);
+  expect(openFiles()).toBe(1);
+  await file.close();
+});
+
+it('refuses a read stream of a file that was opened only to write', async () => {
+  const file = await fs.promises.open('/f.txt', 'a');
+  expect(() => file.createReadStream({ end: 3 } as never)).toThrow(expect.objectContaining({ code: 'EBADF' }));
+  await file.close();
+});

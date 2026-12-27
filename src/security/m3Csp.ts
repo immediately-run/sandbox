@@ -49,6 +49,19 @@
  * The header has no `<meta>` form, and a dev server serves `src/m3.html` as it is.
  * So `local.immediately.run` has the stub, but neither of the other two.
  *
+ * The second script of `m3.html` works where neither of those does. It takes away every
+ * other name of WebRTC, and in an unattended run it removes nested frames, which
+ * `frame-src 'none'` does not refuse when `srcdoc` or a `javascript:` URL makes them. That is
+ * a script working against a job that shares its page, not a boundary: reviews have bypassed
+ * it more than once, and the next DOM method that makes a shadow tree may do so again. Running
+ * the job in a Worker, which has no DOM, is the fix.
+ *
+ * Connection hints are open only in a browser without the header. There a page can insert
+ * `<link rel="preconnect">`, which no directive governs, and data can leave in the host name.
+ * With the header, Chrome 159 opened no such connection (`dns-prefetch` was not tried). Chrome
+ * was launched directly for that: under Playwright's default launch even a page with no policy
+ * did not connect, so a drill there passes without showing anything.
+ *
  * ### The `connect-src 'none'` deviation (the R3-234 architectural finding)
  *
  * `§G1a` and `TRUST_MODES §6` write the M3 policy as `connect-src 'none'`. That
