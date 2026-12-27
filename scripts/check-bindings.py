@@ -25,12 +25,19 @@ def files(root):
         raise error
 
     for directory, dirs, names in os.walk(root, onerror=fail):
+        directory = Path(directory)
+        # Wrangler checks for this redirect before selecting its default config.
+        if directory.relative_to(root).parts[-2:] == (".wrangler", "deploy") and (
+            "config.json" in names or "config.json" in dirs
+        ):
+            redirect = (directory / "config.json").relative_to(root)
+            raise ValueError(f"{redirect}: Wrangler config redirects are not allowed")
         dirs[:] = [d for d in dirs if d not in (".git", "node_modules")]
-        if any((Path(directory) / d).is_symlink() for d in dirs):
+        if any((directory / d).is_symlink() for d in dirs):
             raise ValueError("use a checkout without linked directories")
         for name in names:
             if name.lower() in ("wrangler.toml", "wrangler.json", "wrangler.jsonc"):
-                path = Path(directory) / name
+                path = directory / name
                 if path.is_symlink() or name != "wrangler.toml" or not path.is_file():
                     raise ValueError(f"{path.relative_to(root)}: expected a regular wrangler.toml")
                 yield path

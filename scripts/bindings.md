@@ -13,7 +13,8 @@ pins the complete configuration, including each environment, target account reso
 and migration. Comments and TOML formatting can change freely. A new compatibility
 date or entry point also needs a policy change. Keep secrets out of both files.
 Use a normal checkout with regular files. The check skips Git internals and installed
-Node dependencies and rejects Wrangler JSON and JSONC files.
+Node dependencies and rejects Wrangler JSON and JSONC files and
+`.wrangler/deploy/config.json` redirects anywhere in the checked tree.
 
 Require the code owner's review for policy changes. To remove or rename a Durable
 Object class, explicitly include the migration tag and every affected class in the

@@ -93,6 +93,20 @@ class BindingTests(unittest.TestCase):
         self.worker.write_text(CONFIG)
         self.assertNotEqual(self.result(), 0)
 
+    def test_generated_config_redirects_fail_at_root_and_in_worker_directory(self):
+        for directory in (self.policy.parent, self.worker.parent):
+            with self.subTest(directory=directory.name):
+                redirect = directory / ".wrangler" / "deploy" / "config.json"
+                redirect.parent.mkdir(parents=True)
+                self.assertEqual(self.result(), 0)
+                # Even a redirect naming an approved config is not permitted.
+                redirect.write_text(json.dumps({"configPath": os.path.relpath(self.worker, redirect.parent)}))
+                self.assertEqual(self.result(), 1)
+                redirect.unlink()
+                redirect.symlink_to("missing.json")
+                self.assertEqual(self.result(), 1)
+                redirect.unlink()
+
 
 if __name__ == "__main__":
     unittest.main()
