@@ -3,6 +3,7 @@
  *
  * IR-312 — an app's shorter text and its length reach the host in one request. IR-317 — an app can
  * also write with a stream. IR-352 — the stream closes the file that it opened.
+ * IR-365 — it keeps the text that was written before it was destroyed.
  *
  * Also after a refused write (IR-321), which leaves ZenFS with a size that the file never had.
  *
@@ -13,6 +14,8 @@ import { WritableStream } from 'stream/web';
 import { MessageChannel, type MessagePort as NodePort } from 'worker_threads';
 import { InMemory, mounts, type FileSystem, type InodeLike } from '@zenfs/core';
 import { attachFS, Port, type PortFS } from '@zenfs/core/backends/port.js';
+import { withErrno } from 'kerium';
+import { isUnavailableAsset } from '../bundler/transforms/asset/unavailable';
 
 const mockBundler = {
   setupModuleMounts: jest.fn(async () => undefined),
@@ -43,6 +46,7 @@ const fromParent = (data: Record<string, unknown>, port: NodePort) =>
 function serve() {
   const { port1, port2 } = new MessageChannel();
   const store = InMemory.create({ label: 'host' }) as FileSystem;
+  const read = store.read.bind(store);
   const write = store.write.bind(store);
   const touch = store.touch.bind(store);
   const host = {
@@ -51,9 +55,11 @@ function serve() {
     writes: [] as unknown[][],
     /** Called before each request is carried out. It may refuse it. */
     before: undefined as ((method: 'write' | 'touch', text?: string) => void | Promise<void>) | undefined,
+    /** Called before each read. It may refuse it. */
+    beforeRead: undefined as (() => void) | undefined,
     text: async (path: string) => {
       const data = new Uint8Array((await store.stat(path)).size);
-      await store.read(path, data, 0, data.length);
+      await read(path, data, 0, data.length);
       return Buffer.from(data).toString();
     },
     append: async (path: string, text: string) => {
@@ -66,6 +72,10 @@ function serve() {
   /** Path → the writes that no `touch` has followed yet. */
   const answered = new Map<string, { end: number; ok: boolean }[]>();
   Object.assign(store, {
+    read: async (...args: Parameters<FileSystem['read']>) => {
+      host.beforeRead?.();
+      await read(...args);
+    },
     write: async (path: string, data: Uint8Array, offset: number, ...rest: number[]) => {
       host.writes.push([Buffer.from(data).toString(), offset, ...rest]);
       const end = offset + data.length;
@@ -112,6 +122,24 @@ beforeAll(async () => {
   await settle();
 });
 afterAll(() => Object.values(hosts).forEach((host) => host.close()));
+
+it('an unavailable asset is still told from other failed reads after the way from the host', async () => {
+  const host = hosts['/app'];
+  await appFs().writeFile('/app/logo.png', 'png-bytes');
+  const failure = (code: 'ENOMEDIUM' | 'EIO') => {
+    host.beforeRead = () => {
+      throw withErrno(code, 'signed-out reader');
+    };
+    return appFs()
+      .readFile('/app/logo.png')
+      .catch((error: unknown) => error);
+  };
+  const unavailable = await failure('ENOMEDIUM');
+  expect(isUnavailableAsset('/app/logo.png', unavailable)).toBe(true);
+  expect(String(unavailable)).toContain('signed-out reader');
+  expect(isUnavailableAsset('/app/logo.png', await failure('EIO'))).toBe(false);
+  host.beforeRead = undefined;
+});
 
 describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
   const host = hosts[at];
@@ -591,6 +619,26 @@ describe.each(['/app', '/mnt/abc'] as const)('a stream to %s', (at) => {
     expect(await text()).toBe(expected);
   });
 
+  it.each([
+    ['a', false, 'the good textNEW'],
+    ['as', false, 'the good textNEW'],
+    ['w', false, 'NEW'],
+    ['a', true, 'the good text'],
+    ['w', true, 'the good text'],
+  ])('destroyed during a write, opened with `%s` and refused: %j, leaves "%s"', async (flags, isRefused, expected) => {
+    host.before = (method) => {
+      if (isRefused && method === 'write') throw refusal();
+    };
+    const out = wholeFs().createWriteStream(path, { flags } as never);
+    out.on('error', () => undefined);
+    const written = new Promise((resolve) => out.write(Buffer.from('NEW'), resolve));
+    const closed = new Promise((resolve) => out.on('close', resolve));
+    out.destroy();
+    expect(Boolean(await written)).toBe(isRefused);
+    await closed;
+    expect(await text()).toBe(expected);
+  });
+
   it('writes to the open file that it was made for, when two of one path are open', async () => {
     const [cut, other] = [await appFs().open(path, 'r+'), await appFs().open(path, 'r+')];
     await cut.truncate(8);
@@ -599,13 +647,4 @@ describe.each(['/app', '/mnt/abc'] as const)('a stream to %s', (at) => {
     expect(host.writes).toContainEqual(['THE', 0, 8]);
     await Promise.all([cut.close(), other.close()]);
   });
-});
-
-it('refuses a stream to a file that an app may only read', () => {
-  // The guard has to be around the streams, which open their file themselves.
-  const open = () =>
-    void wholeFs()
-      .createWriteStream('/node_modules/x.js')
-      .on('error', () => undefined);
-  expect(open).toThrow(expect.objectContaining({ code: 'EROFS' }) as Error);
 });

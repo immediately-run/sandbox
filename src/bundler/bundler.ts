@@ -52,6 +52,7 @@ import { collectLocalEntrySideEffects } from './sideEffectImports';
 import { classifyDeclaredEntry } from './entryPoint';
 import { Module } from './module/Module';
 import { CRYPTO_MODULE_CODE, NODE_SHIMMED_BUILTIN_NAMES, UNSUPPORTED_BUILTIN_MODULE_CODE } from './shims';
+import { isUnavailableAsset } from './transforms/asset/unavailable';
 import { Preset } from './presets/Preset';
 import { getPreset } from './presets/registry';
 import { emitPerfMarker } from './perfMarkers';
@@ -63,16 +64,7 @@ import type { FrontmatterParseResult } from '@immediately-run/transpiler';
 import { deriveFrontmatter } from './frontmatterRow';
 import { withHeadings } from './headings';
 import { isFrontmatterSource } from './frontmatterSource';
-import {
-  bindContext,
-  CopyOnWrite,
-  InMemory,
-  mount,
-  mounts,
-  umount,
-  resolveMountConfig,
-  fs as zenfs,
-} from '@zenfs/core';
+import { bindContext, CopyOnWrite, InMemory, mounts, resolveMountConfig, fs as zenfs } from '@zenfs/core';
 
 export type TransformationQueue = NamedPromiseQueue<Module>;
 export type MetadataChange = {
@@ -148,7 +140,7 @@ function reportSeedDiagnostics(seed: MdxMetadataAdditive): void {
 // constant's name, an equals sign and a quoted literal in this file: keep the
 // declaration below a single-quoted literal, and never write that shape anywhere else
 // in this file (a comment included).
-export const DEFAULT_SDK_VERSION = '0.96.0';
+export const DEFAULT_SDK_VERSION = '0.102.0';
 
 // Oldest version each self-hosted module may pin (SDK_PACKAGING_SPEC §5.1(b)).
 // Pins below the floor fail closed at resolve time with a clear error rather than
@@ -501,16 +493,12 @@ export class Bundler {
       readable: new RegistryFS(this.moduleRegistry, this.registryFetcher),
       writable: { backend: InMemory, label: 'node_modules-writable' },
     });
-    // Lazy immutable package reads must not copy files into the CoW merely to
-    // update atime. Concurrent readers otherwise race in ZenFS copyForWrite
-    // (EEXIST), and a read-up manifest can outlive a registry metadata update.
-    nodeModulesFs.attributes.set('no_atime');
     await this.materializeMountPoint('/node_modules');
-    mount('/node_modules', nodeModulesFs);
+    this.fs.readOnlyMounts.mount('/node_modules', nodeModulesFs);
 
     const transpiledFs = await resolveMountConfig({ backend: InMemory, label: 'transpiled' });
     await this.materializeMountPoint('/transpiled');
-    mount('/transpiled', transpiledFs);
+    this.fs.readOnlyMounts.mount('/transpiled', transpiledFs);
 
     // The resolver's empty-module shim (EMPTY_SHIM = '/empty.js', resolver/utils)
     // needs a real file to read. It lives on the root tmpfs (not a mount), written
@@ -916,6 +904,15 @@ export class Bundler {
     }
   }
 
+  /** The text of a module. An asset this reader can't have has none: the asset transformer reads the
+   *  bytes itself, and decides there what the import gives. */
+  private readModuleSource(path: string): Promise<string> {
+    return this.fs.readFileAsync(path).catch((cause) => {
+      if (isUnavailableAsset(path, cause)) return '';
+      throw cause;
+    });
+  }
+
   private async _transformModule(path: string): Promise<Module> {
     let module = this.modules.get(path);
     if (module) {
@@ -925,7 +922,7 @@ export class Bundler {
         // compilation got reset, we re-read the source to ensure it's the latest version.
         // reset happens mostly when we receive changes from the editor, so this ensures we actually output the changes...
         try {
-          module.source = await this.fs.readFileAsync(path);
+          module.source = await this.readModuleSource(path);
         } catch (cause) {
           throw new BundlerError(
             `Failed to re-read source for "${path}" — its source could not be read ` +
@@ -961,7 +958,7 @@ export class Bundler {
       // "has not been transpiled" thrown much later at require()/evaluate time.
       let content: string;
       try {
-        content = await this.fs.readFileAsync(path);
+        content = await this.readModuleSource(path);
       } catch (cause) {
         throw new BundlerError(
           `Failed to load source for "${path}" — its source could not be read, so it ` +
@@ -1428,7 +1425,7 @@ export class Bundler {
     for (const target of targets) {
       if (!this.gitLibraryAliases.has(target)) continue;
       try {
-        umount(target);
+        this.fs.readOnlyMounts.umount(target);
       } catch {
         /* already gone — fine */
       }
@@ -1466,8 +1463,7 @@ export class Bundler {
    * — which is why `addRoot` still runs. The artifact win of R3-290 is preserved; it simply
    * arrives through the consult rather than through adoption.
    *
-   * Read-only comes for free: the aliased fs is the host's `ro` mount, so a write into a
-   * library rejects at the same boundary it always did.
+   * The alias is read-only to the app, as all of `/node_modules` is (`readOnlyMounts.ts`).
    *
    * Idempotent: re-registering re-points the alias at the current mount.
    */
@@ -1487,16 +1483,16 @@ export class Bundler {
     // before the mount, or the mkdir lands inside the mounted library instead.
     const parent = target.slice(0, target.lastIndexOf('/'));
     try {
-      await zenfs.promises.mkdir(parent, { recursive: true });
+      await this.fs.readOnlyMounts.behind(parent)?.mkdir();
     } catch {
       /* already there — fine */
     }
     try {
-      umount(target);
+      this.fs.readOnlyMounts.umount(target);
     } catch {
       /* not previously aliased — fine */
     }
-    mount(target, libFs);
+    this.fs.readOnlyMounts.mount(target, libFs);
     this.gitLibraryAliases.add(target);
     await this.captureGitLibraryDependencies(moduleName, target);
     // The library's cache zip carries its own pre-transpiled artifacts + manifest sidecar,
