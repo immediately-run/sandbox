@@ -43,36 +43,6 @@ function closeBy<S extends ReadStream | WriteStream>(stream: S, stop: () => void
   return stream;
 }
 
-/**
- * Close the file without its size if its last change was a write that was refused. The size counts text
- * that never arrived, and storing it could cut the old text.
- */
-function closeWithoutRefusedText(file: FileHandle): void {
-  const openFile = file['vfs'];
-  let lastChange = { isRefused: false };
-  const noting =
-    <A extends unknown[], R>(change: (...args: A) => Promise<R>, isWrite: boolean) =>
-    async (...args: A): Promise<R> => {
-      const mine = { isRefused: false };
-      lastChange = mine;
-      try {
-        return await change.apply(openFile, args);
-      } catch (error) {
-        mine.isRefused = isWrite;
-        throw error;
-      }
-    };
-  openFile.write = noting(openFile.write, true);
-  for (const name of ['truncate', 'chmod', 'chown', 'utimes'] as const) {
-    openFile[name] = noting(openFile[name] as (...args: number[]) => Promise<void>, false);
-  }
-  const close = file.close.bind(file);
-  file.close = () => {
-    if (lastChange.isRefused) openFile['dirty'] = false;
-    return close();
-  };
-}
-
 /** `file` for a read stream of ZenFS, with Node's `end`. ZenFS leaves out the byte there, and has zero
  *  bytes for what is after the end of the file. */
 const readAsNode = (file: FileHandle): FileHandle =>
@@ -98,7 +68,6 @@ const readAsNode = (file: FileHandle): FileHandle =>
   });
 
 function streamThrough(file: FileHandle): FileHandle {
-  closeWithoutRefusedText(file);
   file.writableWebStream = ({ start } = {}) => {
     // Without a position, each write continues where the last one ended. In a file that was opened to
     // append that is always the end, and as in Node, a `start` doesn't change it.
