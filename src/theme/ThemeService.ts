@@ -1,7 +1,14 @@
 import { IDisposable } from '../utils/Disposable';
 import { Emitter } from '../utils/emitter';
 import { IFrameParentMessageBus } from '../protocol/iframe';
-import { HostTheme, DEFAULT_THEME, THEME_MESSAGE, themesEqual } from './themeState';
+import {
+  HostTheme,
+  HostThemeSelection,
+  DEFAULT_THEME,
+  DEFAULT_THEME_KEY,
+  THEME_MESSAGE,
+  selectionsEqual,
+} from './themeState';
 
 /**
  * Caches the host UI theme the parent relays over postMessage and exposes it to
@@ -10,6 +17,8 @@ import { HostTheme, DEFAULT_THEME, THEME_MESSAGE, themesEqual } from './themeSta
  *
  * Two access patterns, mirroring the SDK surface:
  *  - `getTheme()` — a pollable snapshot of the latest known theme.
+ *  - `getSelection()` / `onSelectionChange(listener)` — the same for the whole
+ *    selection: which theme, which of its modes, and the polarity.
  *  - `onChange(listener)` — fires on every change and, BehaviorSubject-style,
  *    immediately replays the current value to a new listener so late
  *    subscribers (app code boots after the iframe registers) don't miss it.
@@ -18,37 +27,67 @@ import { HostTheme, DEFAULT_THEME, THEME_MESSAGE, themesEqual } from './themeSta
  * `theme` message that arrives before the bundler exists is still captured.
  */
 export class ThemeService {
-  private theme: HostTheme = DEFAULT_THEME;
+  private selection: HostThemeSelection = {
+    theme: DEFAULT_THEME,
+    themeKey: DEFAULT_THEME_KEY,
+    modeId: DEFAULT_THEME,
+  };
   private changeEmitter = new Emitter<HostTheme>();
+  private selectionEmitter = new Emitter<HostThemeSelection>();
 
   constructor(messageBus: IFrameParentMessageBus) {
     messageBus.onMessage((msg: any) => {
       if (msg && msg.type === THEME_MESSAGE && (msg.theme === 'light' || msg.theme === 'dark')) {
-        this.setTheme(msg.theme as HostTheme);
+        // A host that predates the widened push sends only the polarity. It has only the
+        // built-in theme, whose mode ids are the polarities.
+        this.setSelection({
+          theme: msg.theme,
+          themeKey: typeof msg.themeKey === 'string' ? msg.themeKey : DEFAULT_THEME_KEY,
+          modeId: typeof msg.modeId === 'string' ? msg.modeId : msg.theme,
+        });
       }
     });
   }
 
-  private setTheme(next: HostTheme): void {
-    if (themesEqual(this.theme, next)) {
+  private setSelection(next: HostThemeSelection): void {
+    const prev = this.selection;
+    if (selectionsEqual(prev, next)) {
       return;
     }
-    this.theme = next;
-    this.changeEmitter.fire(next);
+    this.selection = next;
+    if (prev.theme !== next.theme) {
+      this.changeEmitter.fire(next.theme);
+    }
+    this.selectionEmitter.fire(next);
   }
 
-  /** Pollable snapshot of the current host theme. */
+  /** Pollable snapshot of the current host theme polarity. */
   getTheme(): HostTheme {
-    return this.theme;
+    return this.selection.theme;
+  }
+
+  /** Pollable snapshot of the current host theme selection. */
+  getSelection(): HostThemeSelection {
+    return this.selection;
   }
 
   /**
-   * Subscribe to theme changes. The listener is invoked immediately with the
+   * Subscribe to polarity changes. The listener is invoked immediately with the
    * current theme, then again on every change. Returns a disposable.
    */
   onChange(listener: (theme: HostTheme) => void): IDisposable {
     const disposable = this.changeEmitter.event(listener);
-    listener(this.theme);
+    listener(this.selection.theme);
+    return disposable;
+  }
+
+  /**
+   * Subscribe to selection changes, a custom theme of the same polarity included.
+   * Replays the current selection immediately, like {@link onChange}.
+   */
+  onSelectionChange(listener: (selection: HostThemeSelection) => void): IDisposable {
+    const disposable = this.selectionEmitter.event(listener);
+    listener(this.selection);
     return disposable;
   }
 }
