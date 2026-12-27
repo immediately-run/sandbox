@@ -9,9 +9,10 @@
  *    knows that it was cut, and closing it stores its own length, not the stream's.
  *  - `createWriteStream(path, { flags })` ignores the flags and always empties the file, also with `a`.
  *  - Without a `start`, a stream begins at 0, also in a file that was opened to append.
+ *  - A read stream leaves out the byte at its `end`, and adds zero bytes for an `end` behind the text.
  *
  * The file that `createWriteStream(path)` or `createReadStream(path)` opens is never closed either, and
- * nobody else can reach it (IR-352, IR-365).
+ * nobody else can reach it (IR-352, IR-365). `open` gives an app a file with the same corrections.
  *
  * One difference to Node is left. A stream with a `start` and no `flags` keeps the old text before the
  * start, where Node has zero bytes: a length can only cut the host's text at its end.
@@ -31,7 +32,8 @@ type StreamOptions = {
   destroy?: (error: Error | null, done: Done) => void;
 };
 
-/** The files with a size that counts text which never arrived. Storing it could cut the old text. */
+/** The files whose last write was refused. Their size counts text which never arrived, and storing it
+ *  could cut the old text. */
 const refused = new WeakSet<FileHandle>();
 
 /** ZenFS's `close` answers before the file is closed. And it destroys a write stream that still has text. */
@@ -44,19 +46,56 @@ function closeBy<S extends ReadStream | WriteStream>(stream: S, stop: () => void
   return stream;
 }
 
-function streamThrough(file: FileHandle): FileHandle {
+/** Correct what a file that was just opened does. */
+function asInNode(file: FileHandle): FileHandle {
+  const vfs = file['vfs'];
+  // All of the file's ways to write end here.
+  const write = vfs.write.bind(vfs);
+  vfs.write = async (...args) => {
+    try {
+      const written = await write(...args);
+      refused.delete(file);
+      return written;
+    } catch (error) {
+      refused.add(file);
+      throw error;
+    }
+  };
+  const close = file.close.bind(file);
+  file.close = () => {
+    if (refused.has(file)) vfs['dirty'] = false;
+    return close();
+  };
+  const readable = file.readableWebStream.bind(file);
+  file.readableWebStream = ({ start, end } = {}) => {
+    if (end === undefined) return readable({ start });
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    return new ReadableStream<Uint8Array>({
+      pull: async (controller) => {
+        if (!reader) {
+          const { size } = await vfs.fs.stat(vfs.internalPath);
+          // ZenFS stops before `end`. Node includes it, and stops where the file does.
+          reader = readable({ start, end: Math.min(end + 1, size) }).getReader();
+        }
+        const { done, value } = await reader.read();
+        if (done) controller.close();
+        else controller.enqueue(value);
+      },
+      cancel: (reason) => reader?.cancel(reason),
+    }) as ReturnType<typeof readable>;
+  };
+  const createReadStream = file.createReadStream.bind(file);
+  file.createReadStream = (options) => {
+    const stream = createReadStream(options);
+    return closeBy(stream, () => stream.destroy());
+  };
   file.writableWebStream = ({ start } = {}) => {
     // Without a position, each write continues where the last one ended. In a file that was opened to
     // append that is always the end, and as in Node, a `start` doesn't change it.
-    let position = file['vfs'].flag & constants.O_APPEND ? undefined : start;
+    let position = vfs.flag & constants.O_APPEND ? undefined : start;
     return new WritableStream<Uint8Array>({
       write: async (chunk) => {
-        try {
-          await file.write(chunk, 0, chunk.byteLength, position);
-        } catch (error) {
-          refused.add(file);
-          throw error;
-        }
+        await file.write(chunk, 0, chunk.byteLength, position);
         if (position !== undefined) position += chunk.byteLength;
       },
       // The file may stay open for long. So this stores what closing it would: the dates, and the
@@ -74,7 +113,6 @@ function streamThrough(file: FileHandle): FileHandle {
 }
 
 async function closeFile(file: FileHandle): Promise<void> {
-  if (refused.has(file)) file['vfs']['dirty'] = false;
   try {
     await file.close();
   } catch (error) {
@@ -107,10 +145,10 @@ function withOwnFile<S extends ReadStream | WriteStream>(
         const finish = (reason: Error | null) =>
           options.destroy ? options.destroy.call(stream, reason, done) : done(reason);
         file
-          // The stream itself reports a file that couldn't be opened.
-          .then(letGo, () => undefined)
+          .then(letGo)
           .then(
             () => finish(error),
+            // Also a file that couldn't be opened, if the stream was destroyed before that was known.
             (failed) => finish(error ?? failed),
           )
           .catch(done);
@@ -133,7 +171,7 @@ const wrapPromises = (promises: Record<string, unknown>): Record<string, unknown
       if (typeof prop !== 'string' || typeof value !== 'function') return value;
       if (prop !== 'open') return (value as FsMethod).bind(target);
       return async (...args: unknown[]) =>
-        streamThrough(await (value as typeof zenFs.promises.open).apply(target as never, args as never));
+        asInNode(await (value as typeof zenFs.promises.open).apply(target as never, args as never));
     },
   });
 
@@ -144,7 +182,7 @@ export function withFileStreams<T extends { promises: object }>(boundFs: T): T {
     if (prop === 'createReadStream') {
       return (path: string, given?: unknown) => {
         const options = optionsOf(given);
-        const opened = () => promises().open(path, 'r', options.mode);
+        const opened = async () => asInNode(await promises().open(path, 'r'));
         const stream = withOwnFile(zenFs.ReadStream, options, opened, () => undefined);
         return closeBy(stream, () => stream.destroy());
       };
@@ -153,7 +191,7 @@ export function withFileStreams<T extends { promises: object }>(boundFs: T): T {
     return (path: string, given?: unknown) => {
       const options = optionsOf(given);
       let lastWrite: Promise<void> | undefined;
-      const opened = async () => streamThrough(await promises().open(path, options.flags ?? 'w', options.mode));
+      const opened = async () => asInNode(await promises().open(path, options.flags ?? 'w', options.mode));
       const stream = withOwnFile(zenFs.WriteStream, options, opened, () => lastWrite);
       // A write waits for the file to be open, so the file alone doesn't know of every one.
       const write = stream._write.bind(stream);

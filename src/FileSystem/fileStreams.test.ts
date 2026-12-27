@@ -1,7 +1,7 @@
 /**
  * IR-317 — an app's write streams, on a mount in memory, because ZenFS's own go wrong on every mount.
  * IR-352 — they close the file that they opened. IR-365 — read streams do too, and a stream that is
- * destroyed keeps the text that was written.
+ * destroyed keeps the text that was written. IR-374 — a read stream's `end`, and what a stream reports.
  * `hostPort.test.ts` covers the mounts of the host.
  */
 import { ReadableStream, WritableStream } from 'stream/web';
@@ -197,10 +197,95 @@ describe('the file that `createReadStream` opened', () => {
     expect(openFiles()).toBe(0);
   });
 
+  // What Node gives for each.
+  it.each([
+    [{ start: 4 }, 'good text'],
+    [{ start: 2, end: 5 }, 'e go'],
+    [{ end: 0 }, 't'],
+    [{ start: 12, end: 12 }, 't'],
+    [{ end: 100 }, 'the good text'],
+    [{ end: Infinity }, 'the good text'],
+    [{ start: 20 }, ''],
+    [{ start: 20, end: 30 }, ''],
+  ])('gives the bytes for %j, as one from `promises.open` does', async (options, expected) => {
+    const file = await fs.promises.open('/f.txt');
+    for (const reader of [fs.createReadStream('/f.txt', options as never), file.createReadStream(options)]) {
+      const chunks: Buffer[] = [];
+      for await (const chunk of reader) chunks.push(chunk as Buffer);
+      expect(Buffer.concat(chunks).toString()).toBe(expected);
+    }
+    await file.close();
+    expect(openFiles()).toBe(0);
+  });
+
+  it('gives the last bytes of a text that is longer than one chunk', async () => {
+    const long = 'x'.repeat(10_000) + 'the end';
+    await fs.promises.writeFile('/f.txt', long);
+    const chunks: Buffer[] = [];
+    for await (const chunk of fs.createReadStream('/f.txt', { start: 1, end: 10_002 } as never)) chunks.push(chunk);
+    expect(Buffer.concat(chunks).toString()).toBe(long.slice(1, 10_003));
+  });
+
+  it('is closed when a stream with an `end` is destroyed at the first text', async () => {
+    const reader = fs.createReadStream('/f.txt', { end: 5 } as never);
+    reader.on('data', () => reader.destroy());
+    await closed(reader);
+    expect(openFiles()).toBe(0);
+  });
+
   it('reports a file that does not exist', async () => {
     const reader = fs.createReadStream('/none.txt');
     const error = await new Promise((resolve) => reader.on('error', resolve));
     expect(error).toMatchObject({ code: 'ENOENT' });
+  });
+});
+
+/** The events that tell an app how a stream ended, in order. */
+const outcome = (stream: Stream | Reader) =>
+  new Promise<string[]>((resolve) => {
+    const events: string[] = [];
+    stream.on('error', (error: Error & { code?: string }) => events.push(error.code ?? error.message));
+    stream.on('close', () => {
+      events.push('close');
+      setTimeout(() => resolve(events), 20); // in case a second one follows
+    });
+  });
+
+describe('a stream that is destroyed tells, as in Node,', () => {
+  it.each<[string, () => Stream | Reader]>([
+    ['ENOENT', () => fs.createReadStream('/none.txt')],
+    ['EEXIST', () => fs.createWriteStream('/f.txt', { flags: 'wx' } as never)],
+  ])('that its file could not be opened: %s', async (code, create) => {
+    const stream = create();
+    stream.destroy();
+    expect(await outcome(stream)).toEqual([code, 'close']);
+    const other = create();
+    other.destroy(new Error('the app has its own reason'));
+    expect(await outcome(other)).toEqual(['the app has its own reason', 'close']);
+  });
+
+  it('that the `destroy` that the app gave throws', async () => {
+    const destroy = () => {
+      throw new Error('boom');
+    };
+    for (const stream of [
+      fs.createReadStream('/f.txt', { destroy } as never),
+      fs.createWriteStream('/f.txt', { flags: 'a', destroy } as never),
+    ]) {
+      stream.destroy();
+      expect(await outcome(stream)).toEqual(['boom', 'close']);
+    }
+    expect(openFiles()).toBe(0);
+  });
+
+  it('once that it is closed, for a file from `promises.open`', async () => {
+    const file = await fs.promises.open('/f.txt');
+    const reader = file.createReadStream();
+    const events = outcome(reader);
+    await new Promise((resolve) => reader.close(resolve));
+    expect(await events).toEqual(['close']);
+    expect(openFiles()).toBe(1);
+    await file.close();
   });
 });
 

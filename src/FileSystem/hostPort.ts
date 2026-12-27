@@ -9,8 +9,11 @@
  *     write(path, data, offset, length)
  *
  * and stores both in one step. So the first write after a cut names the file's length.
+ *
+ * Otherwise an open file doesn't know how long the host's is: someone else may have added text since
+ * it was opened. So only a cut sends the app's length, and only until the host has it (IR-374).
  */
-import { resolveMountConfig, type Inode } from '@zenfs/core';
+import { Inode, resolveMountConfig } from '@zenfs/core';
 import { Port, PortFS } from '@zenfs/core/backends/port.js';
 
 /**
@@ -70,8 +73,14 @@ class HostPortFS extends PortFS {
 
   async touch(...[path, metadata]: Parameters<PortFS['touch']>): Promise<void> {
     const cut = this.files.unsent(metadata);
-    await super.touch(path, metadata);
-    cut?.stored();
+    if (cut) {
+      await super.touch(path, metadata);
+      cut.stored();
+      return;
+    }
+    // A `touch` always names a length, so it names the one that the host has.
+    const { size } = await super.stat(path);
+    await super.touch(path, { ...(metadata instanceof Inode ? metadata.toJSON() : metadata), size });
   }
 
   /** Only until the host has stored the length. Later it may be an old one, and would cut what

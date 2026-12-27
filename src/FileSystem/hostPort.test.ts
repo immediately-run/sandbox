@@ -3,7 +3,8 @@
  *
  * IR-312 — an app's shorter text and its length reach the host in one request. IR-317 — an app can
  * also write with a stream. IR-352 — the stream closes the file that it opened.
- * IR-365 — it keeps the text that was written before it was destroyed.
+ * IR-365 — it keeps the text that was written before it was destroyed. IR-374 — closing a file
+ * cuts no text that arrived from elsewhere.
  *
  * This boots the real frame, mounts both of its filesystems over real ports, and saves through the
  * `fs` that app code gets. ZenFS decides what is sent. Only the bundler is a stand-in.
@@ -393,6 +394,81 @@ describe.each(['/app', '/mnt/abc'] as const)('a stream to %s', (at) => {
     expect(Boolean(await written)).toBe(isRefused);
     await closed;
     expect(await text()).toBe(expected);
+  });
+
+  describe('and a text from elsewhere', () => {
+    const elsewhere = () => host.append('/s.txt', '+OTHER');
+    type File = Awaited<ReturnType<ReturnType<typeof appFs>['open']>>;
+
+    it.each<[string, (out: ReturnType<Fs['createWriteStream']>) => void]>([
+      ['end', (out) => out.end()],
+      ['destroy', (out) => out.destroy()],
+    ])('keeps both after `%s`', async (_, stop) => {
+      const out = wholeFs().createWriteStream(path, { flags: 'a' } as never);
+      await new Promise((resolve) => out.write(Buffer.from('NEW'), resolve));
+      await elsewhere();
+      const closed = new Promise((resolve) => out.on('close', resolve));
+      stop(out);
+      await closed;
+      expect(await text()).toBe('the good textNEW+OTHER');
+    });
+
+    it.each<[string, string, (file: File) => Promise<unknown>, string]>([
+      ['a write', 'a', (file) => file.write('NEW'), 'the good textNEW+OTHER'],
+      ['a new text', 'w', (file) => file.write('NEW'), 'NEW+OTHER'],
+      ['a cut that is stored', 'r+', async (file) => (await file.truncate(3), await file.sync()), 'the+OTHER'],
+      ['a new mode', 'r+', (file) => file.chmod(0o600), 'the good text+OTHER'],
+    ])('keeps both after %s and `file.close`', async (_, flags, change, expected) => {
+      const file = await appFs().open(path, flags);
+      await change(file);
+      await elsewhere();
+      await file.close();
+      expect(await text()).toBe(expected);
+    });
+
+    it('keeps the new mode as well', async () => {
+      const file = await appFs().open(path, 'r+');
+      await file.chmod(0o600);
+      await elsewhere();
+      await file.close();
+      const { mode, size } = await appFs().stat(path);
+      expect([mode & 0o777, size]).toEqual([0o600, 'the good text+OTHER'.length]);
+    });
+
+    it('still cuts it when the app cuts the file after that', async () => {
+      const file = await appFs().open(path, 'r+');
+      await elsewhere();
+      await file.truncate(3);
+      await file.close();
+      expect(await text()).toBe('the');
+    });
+  });
+
+  describe('a refused write on a file from `promises.open`', () => {
+    const refuseWrites = () => {
+      host.before = (method) => {
+        if (method === 'write') throw refusal();
+      };
+    };
+
+    it.each(['write', 'writeFile', 'appendFile'] as const)('by `%s` leaves the old text whole', async (method) => {
+      refuseWrites();
+      const file = await appFs().open(path, 'w');
+      await expect(file[method]('NEW')).rejects.toMatchObject({ code: 'EIO' });
+      await file.close();
+      expect(await text()).toBe('the good text');
+    });
+
+    it('is forgotten once a later one is stored', async () => {
+      refuseWrites();
+      const file = await appFs().open(path, 'w');
+      await expect(file.write('NEW', 0)).rejects.toMatchObject({ code: 'EIO' });
+      host.before = undefined;
+      await file.write('NEW', 0);
+      await file.truncate(2);
+      await file.close();
+      expect(await text()).toBe('NE');
+    });
   });
 
   it('writes to the open file that it was made for, when two of one path are open', async () => {
