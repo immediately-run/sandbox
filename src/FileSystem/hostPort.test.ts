@@ -35,7 +35,7 @@ type Fs = typeof import('@zenfs/core').fs;
 const wholeFs = () => (globalThis as unknown as { __sandpackSharedFs: Fs }).__sandpackSharedFs;
 const appFs = () => wholeFs().promises;
 
-const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 20));
 type Handle = Awaited<ReturnType<Fs['promises']['open']>>;
 const fromParent = (data: Record<string, unknown>, port: NodePort) =>
   window.dispatchEvent(
@@ -63,6 +63,8 @@ function serve() {
     before: undefined as ((method: 'write' | 'touch', text?: string) => void | Promise<void>) | undefined,
     /** Called before each read. It may refuse it. */
     beforeRead: undefined as (() => void) | undefined,
+    /** Called when it knows how long a file is, and hasn't said so yet. It may refuse it. */
+    onStat: undefined as (() => void | Promise<void>) | undefined,
     text: async (path: string) => {
       const data = new Uint8Array((await store.stat(path)).size);
       await read(path, data, 0, data.length);
@@ -108,6 +110,12 @@ function serve() {
   const port = RPC.from(port1 as never);
   RPC.attach(port, (request) => {
     const { method, args } = request as unknown as { method: string; args: unknown[] };
+    const stat = async (path: string) => {
+      const inode = await store.stat(path);
+      await host.onStat?.();
+      return inode;
+    };
+    if (method === 'stat') return RPC.handleRequest(port, { stat } as never, request as never);
     if (method === 'touch') host.touches.push(args[2]);
     const keepsLength = method === 'touch' && !host.isOld && args[2] === true;
     // ZenFS passes two arguments of a `touch` on.
@@ -161,7 +169,7 @@ describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
   const path = `${at}/f.txt`;
 
   beforeEach(async () => {
-    host.before = undefined;
+    host.before = host.onStat = undefined;
     host.isOld = false;
     await appFs().writeFile(path, 'the good text');
     host.writes.length = host.touches.length = 0;
@@ -507,6 +515,7 @@ describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
       await file.sync();
       await file.chmod(0o600);
     };
+    const wroteAndCut = (file: Handle) => file.write('NEW', 10).then(() => cutAndSynced(file));
 
     it.each<[string, string, (file: Handle) => Promise<unknown>, string]>([
       ['adding to its end', 'a', (file) => file.write('NEW'), 'the good textNEW+OTHER'],
@@ -536,6 +545,7 @@ describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
       ['closes', 'a', (file) => file.write('NEW'), 'the good textNEW+OTHER'],
       ['closes, after it emptied and wrote,', 'w', (file) => file.write('NEW'), 'NEW+OTHER'],
       ['closes, some time after it cut,', 'r+', cutAndSynced, 'the good+OTHER'],
+      ['closes, some time after it wrote and cut,', 'r+', wroteAndCut, 'the good+OTHER'],
       ['syncs', 'r+', (file) => file.write('GOOD', 4).then(() => file.sync()), 'the GOOD text+OTHER'],
       ['closes after a new mode of', 'r+', (file) => file.chmod(0o600), 'the good text+OTHER'],
       ['closes after new dates of', 'r+', (file) => file.utimes(1, 2), 'the good text+OTHER'],
@@ -663,6 +673,13 @@ describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
       expect(await host.text('/f.txt')).toMatch(/^NEW good text[^]{7}$/);
     });
 
+    it('also after a second write', async () => {
+      const file = await longer();
+      await file.write('MORE', 1);
+      await file.close();
+      expect(await host.text('/f.txt')).toMatch(/^NMOREood text[^]{7}$/);
+    });
+
     it.each<[string, (file: Handle) => Promise<unknown>]>([
       ['it was synced', (file) => file.sync()],
       ['the app cut it again', (file) => file.truncate(5).then(() => file.write('NEW', 0))],
@@ -682,6 +699,109 @@ describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
       expect(host.touches).toEqual([true]);
       expect(await host.text('/f.txt')).toBe('NEW good text+MUCH+LONGER');
     });
+  });
+
+  // The host hears of a cut only when the file is written or closed. By then it may cut the text that
+  // the app has stored through another open file. (This store shows the text again that was cut.)
+  describe('has the file open twice', () => {
+    const emptied = () => appFs().open(path, 'w');
+    const cut = async () => {
+      const file = await appFs().open(path, 'r+');
+      await file.truncate(3);
+      return file;
+    };
+    const wrote = async () => {
+      const file = await appFs().open(path, 'r+');
+      await file.write('NEW', 5);
+      await file.write('THE', 0);
+      return file;
+    };
+
+    it.each([
+      ['emptied', emptied],
+      ['cut', cut],
+    ])('and keeps what one wrote if the other one %s it and is closed first', async (_, openShorter) => {
+      const shorter = await openShorter();
+      const file = await wrote();
+      await shorter.close();
+      await file.close();
+      expect(await host.text('/f.txt')).toBe('THE gNEW text');
+    });
+
+    // The host has the cut, but hasn't made it yet when it is asked for the length.
+    it.each<[string, (file: Handle) => Promise<unknown>]>([
+      ['is synced', (file) => file.sync()],
+      ['writes', (file) => file.write('A', 0)],
+    ])(
+      'and keeps what one wrote while the host still carries out the cut of the other one, which %s',
+      async (_, send) => {
+        const shorter = await cut();
+        const file = await wrote();
+        host.before = () => {
+          host.before = undefined;
+          return settle();
+        };
+        await Promise.all([send(shorter), file.close()]);
+        await shorter.close();
+        expect(await host.text('/f.txt')).toMatch(/^.HE gNEW text$/);
+      },
+    );
+
+    it('and keeps what one wrote if the other one cuts it before the answer about the length', async () => {
+      const shorter = await cut();
+      const file = await wrote();
+      let closed: Promise<void> | undefined;
+      host.onStat = () => {
+        closed ??= shorter.close();
+        return settle();
+      };
+      await file.close();
+      await closed;
+      host.onStat = undefined;
+      expect(closed).toBeDefined();
+      expect(await host.text('/f.txt')).toBe('THE gNEW text');
+    });
+
+    it('and keeps what one wrote and synced before the other one cut it', async () => {
+      const shorter = await cut();
+      const file = await appFs().open(path, 'r+');
+      await file.write('NEW', 5);
+      await file.sync();
+      await shorter.close();
+      await file.chmod(0o600);
+      await file.close();
+      expect(await host.text('/f.txt')).toBe('the gNEW text');
+    });
+
+    it('and gets the length that one set, if the other one had cut it shorter', async () => {
+      const file = await appFs().open(path, 'r+');
+      await (await cut()).close();
+      await file.truncate(10);
+      await file.write('N', 0);
+      await file.close();
+      expect(await host.text('/f.txt')).toMatch(/^Nhe[^]{7}$/);
+    });
+
+    it('and a write that is stored succeeds, even if the host then fails to say how long the file is', async () => {
+      const file = await appFs().open(path, 'r+');
+      await file.truncate(10);
+      host.onStat = () => {
+        throw refusal();
+      };
+      await file.write('NEW', 0);
+      host.onStat = undefined;
+      await file.close();
+      expect(await host.text('/f.txt')).toBe('NEW good t');
+    });
+  });
+
+  it('asks for the length only when it closes the file, if the text ends there', async () => {
+    const file = await appFs().open(path, 'w');
+    host.onStat = jest.fn();
+    await file.write('NEW');
+    expect(host.onStat).not.toHaveBeenCalled();
+    host.onStat = undefined;
+    await file.close();
   });
 
   it('keeps a text that is on its way while the file is synced', async () => {
