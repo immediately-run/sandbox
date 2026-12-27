@@ -60,6 +60,22 @@ const entryScript = (html) => {
   return m ? m[1] : null;
 };
 
+/** The attribute of the stub that `m3.html` puts in place of `RTCPeerConnection`. */
+const WEBRTC_STUB = 'data-m3-webrtc-stub';
+
+/**
+ * Whether only that stub runs before the script that takes the rest of WebRTC away. The build
+ * adds scripts of its own, and one that ran sooner could keep a constructor. The import map
+ * it adds is data, and runs nothing.
+ */
+const guardRunsFirst = (html) => {
+  const scripts = [...html.replace(/<!--[\s\S]*?-->/g, '').matchAll(/<script([^>]*)>([\s\S]*?)<\/script>/gi)];
+  const first = scripts.find(
+    ([, attributes]) => !/type="importmap"/i.test(attributes) && !attributes.includes(WEBRTC_STUB),
+  );
+  return first !== undefined && first[2].includes('RTC');
+};
+
 /**
  * Read the expected policy, before its `script-src` is tightened, out of the SOURCE
  * OF TRUTH rather than restating it.
@@ -103,6 +119,9 @@ export function checkDistDocuments(distDir, expected) {
             `    expected: ${strictPolicyFor(expected, html)}`,
         );
       }
+      if (!guardRunsFirst(html)) {
+        problems.push(`UNGUARDED ${file} — a script other than the stub runs before the one that takes WebRTC away.`);
+      }
     }
   }
 
@@ -129,7 +148,8 @@ export function checkDistDocuments(distDir, expected) {
 function selfTest() {
   const dir = mkdtempSync(join(tmpdir(), 'dist-doc-selftest-'));
   const POLICY = "default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: data:; connect-src 'self'";
-  const INLINE = '<script type="importmap">{"imports":{}}</script><script data-stub>stub()</script>';
+  const STUB = `<script ${WEBRTC_STUB}>stub()</script>`;
+  const INLINE = `<script type="importmap">{"imports":{}}</script>${STUB}<script>/^RTC/</script>`;
   const STRICT = strictPolicyFor(POLICY, INLINE);
   const doc = (csp) =>
     `<!DOCTYPE html><html><head>${INLINE}${
@@ -168,6 +188,14 @@ function selfTest() {
         writeFileSync(join(dir, 'm3.html'), doc("default-src 'none'"));
       },
       expect: /STALE m3\.html/,
+    },
+    {
+      name: 'an m3.html with a script before its stub and its guard is caught',
+      write: () => {
+        writeFileSync(join(dir, 'index.html'), doc(null));
+        writeFileSync(join(dir, 'm3.html'), doc(STRICT).replace(STUB, `<script src="./early.js"></script>${STUB}`));
+      },
+      expect: /UNGUARDED m3\.html/,
     },
     {
       name: 'an m3.html whose script-src was never tightened is caught',
