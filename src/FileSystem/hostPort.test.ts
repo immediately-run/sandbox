@@ -795,6 +795,29 @@ describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
     });
   });
 
+  // Each cut may make the answer about the length an old one, so the frame asks again.
+  it.each<[string, (file: Handle) => Promise<unknown>]>([
+    ['closed', (file) => file.write('A', 0).then(() => file.close())],
+    ['synced', (file) => file.write('A', 0).then(() => file.sync())],
+    ['cut and written', (file) => file.truncate(10).then(() => file.write('A', 0))],
+  ])('ends when the file is %s while the app cuts it again and again through another open file', async (_, save) => {
+    const file = await appFs().open(path, 'r+');
+    const other = await appFs().open(path, 'r+');
+    let isBusy = true;
+    const cutting = (async () => {
+      while (isBusy) {
+        await other.truncate(3);
+        await other.write('xyz', 0);
+      }
+    })();
+    const saved = save(file).then(() => 'saved');
+    const first = await Promise.race([saved, new Promise((resolve) => setTimeout(resolve, 2000, 'still waiting'))]);
+    isBusy = false;
+    await Promise.all([cutting, saved]);
+    await Promise.all([file.close(), other.close()].map((closed) => closed.catch(() => undefined)));
+    expect(first).toBe('saved');
+  });
+
   it('asks for the length only when it closes the file, if the text ends there', async () => {
     const file = await appFs().open(path, 'w');
     host.onStat = jest.fn();

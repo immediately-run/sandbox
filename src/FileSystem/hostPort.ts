@@ -215,13 +215,14 @@ class HostPortFS extends PortFS {
     );
   }
 
-  /** The file's length, after every cut that this frame has sent. */
+  /** The file's length, after every cut that this frame has sent. If the app cuts it again and again
+   *  through another open file, there is always a newer cut. So the fifth answer is taken as it is. */
   private async sizeAtHost(path: string): Promise<number> {
-    for (;;) {
+    for (let tries = 1; ; tries++) {
       const last = this.lastLength.get(path);
       await last;
       const { size } = await super.stat(path);
-      if (this.lastLength.get(path) === last) return size;
+      if (this.lastLength.get(path) === last || tries === 5) return size;
     }
   }
 
