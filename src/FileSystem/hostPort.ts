@@ -11,9 +11,15 @@
  * and stores both in one step. So the first write after a cut names the file's length.
  *
  * A `touch` always names a length. Somebody else may have made the file longer since the app opened it,
- * so unless the app has set it, that is at least the length that the host has (IR-374).
+ * so unless the app has set it, that is at least the length that the host has (IR-374). It can be out
+ * of date when it arrives, so a third argument says that it isn't one to set (IR-396):
+ *
+ *     touch(path, metadata, true)
+ *
+ * A host from before that ignores it, and sets the length. So this still asks for the length first.
+ * ZenFS needs it too: it adds the app's next text at the end that it knows.
  */
-import { resolveMountConfig, type Inode, type InodeLike } from '@zenfs/core';
+import { Inode, resolveMountConfig, type InodeLike } from '@zenfs/core';
 import { Port, PortFS } from '@zenfs/core/backends/port.js';
 
 interface OpenFile {
@@ -157,8 +163,12 @@ class HostPortFS extends PortFS {
       // The app may have cut the file meanwhile.
       if (this.files.isUncut(metadata)) this.files.grow(metadata, size);
     }
+    const keepsLength = this.files.isUncut(metadata) ? [true] : [];
     const stored = this.files.touching(metadata);
-    await super.touch(path, metadata);
+    // As ZenFS's own `touch`, which passes two arguments on.
+    const { buffer, byteOffset, byteLength } = metadata instanceof Inode ? metadata : new Inode(metadata);
+    const bytes = new Uint8Array(buffer, byteOffset, byteLength);
+    await this.rpc('touch', ...([path, bytes, ...keepsLength] as unknown as [string, Uint8Array]));
     stored();
   }
 

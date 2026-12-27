@@ -5,6 +5,7 @@
  * also write with a stream. IR-352 — the stream closes the file that it opened.
  * IR-365 — it keeps the text that was written before it was destroyed.
  * IR-374 — closing a file keeps the text that others have added since it was opened.
+ * IR-396 — also the text that they add while the file is being closed.
  *
  * Also after a refused write (IR-321), which leaves ZenFS with a size that the file never had.
  *
@@ -13,8 +14,8 @@
  */
 import { WritableStream } from 'stream/web';
 import { MessageChannel, type MessagePort as NodePort } from 'worker_threads';
-import { InMemory, Inode, mounts, type FileSystem, type InodeLike } from '@zenfs/core';
-import { attachFS, Port, type PortFS } from '@zenfs/core/backends/port.js';
+import { InMemory, Inode, mounts, RPC, type FileSystem, type InodeLike } from '@zenfs/core';
+import { Port, type PortFS } from '@zenfs/core/backends/port.js';
 import { withErrno } from 'kerium';
 import { isUnavailableAsset } from '../bundler/transforms/asset/unavailable';
 
@@ -42,7 +43,8 @@ const fromParent = (data: Record<string, unknown>, port: NodePort) =>
   );
 
 /** The host's end of a mount. As in site-main (`serializeCowWrites.ts`), it takes a length along with
- *  a text. It also knows a refused save by the size that closes it, and keeps the file's length. */
+ *  a text, and keeps the file's own when a `touch` says so. It also knows a refused save by the size that
+ *  closes it, and keeps the file's length. */
 function serve() {
   const { port1, port2 } = new MessageChannel();
   const store = InMemory.create({ label: 'host' }) as FileSystem;
@@ -53,6 +55,10 @@ function serve() {
     port: port2,
     /** What each `write` asked for: the text, where it goes, and the length if it names one. */
     writes: [] as unknown[][],
+    /** Whether each `touch` said that the file keeps its length. */
+    touches: [] as unknown[],
+    /** Whether it is one from before IR-396, which doesn't look at that. */
+    isOld: false,
     /** Called before each request is carried out. It may refuse it. */
     before: undefined as ((method: 'write' | 'touch', text?: string) => void | Promise<void>) | undefined,
     /** Called before each read. It may refuse it. */
@@ -91,15 +97,24 @@ function serve() {
       await touch(path, { size: Math.min(rest[0] ?? size, size) });
       answer(true);
     },
-    touch: async (path: string, metadata: Partial<InodeLike>) => {
+    touch: async (path: string, metadata: Partial<InodeLike>, keepsLength?: boolean) => {
       await host.before?.('touch');
       const writes = answered.get(path)?.filter(({ end }) => end === metadata.size) ?? [];
       answered.delete(path);
       const isRefusedSave = writes.length > 0 && !writes.some(({ ok }) => ok);
-      if (!isRefusedSave) await touch(path, metadata);
+      if (!isRefusedSave) await touch(path, keepsLength ? { ...metadata, size: undefined } : metadata);
     },
   });
-  attachFS(port1 as never, store);
+  const port = RPC.from(port1 as never);
+  RPC.attach(port, (request) => {
+    const { method, args } = request as unknown as { method: string; args: unknown[] };
+    if (method === 'touch') host.touches.push(args[2]);
+    const keepsLength = method === 'touch' && !host.isOld && args[2] === true;
+    // ZenFS passes two arguments of a `touch` on.
+    const touch = store.touch as (...sent: unknown[]) => Promise<void>;
+    const keeping = { touch: (path: string, metadata: InodeLike) => touch(path, metadata, true) };
+    return RPC.handleRequest(port, keepsLength ? (keeping as never) : store, request as never);
+  });
   return host;
 }
 
@@ -147,8 +162,9 @@ describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
 
   beforeEach(async () => {
     host.before = undefined;
+    host.isOld = false;
     await appFs().writeFile(path, 'the good text');
-    host.writes.length = 0;
+    host.writes.length = host.touches.length = 0;
   });
 
   it('sends the length of a shorter text along with it', async () => {
@@ -486,6 +502,12 @@ describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
   });
 
   describe('keeps the text that somebody else added', () => {
+    const cutAndSynced = async (file: Handle) => {
+      await file.truncate(8);
+      await file.sync();
+      await file.chmod(0o600);
+    };
+
     it.each<[string, string, (file: Handle) => Promise<unknown>, string]>([
       ['adding to its end', 'a', (file) => file.write('NEW'), 'the good textNEW+OTHER'],
       ['emptying it', 'w', (file) => file.write('NEW'), 'NEW+OTHER'],
@@ -507,6 +529,49 @@ describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
       await change(file);
       await file.close();
       expect(await host.text('/f.txt')).toBe(expected);
+    });
+
+    // The text arrives when the frame has the length already, and the host not yet the `touch`.
+    it.each<[string, string, (file: Handle) => Promise<unknown>, string]>([
+      ['closes', 'a', (file) => file.write('NEW'), 'the good textNEW+OTHER'],
+      ['closes, after it emptied and wrote,', 'w', (file) => file.write('NEW'), 'NEW+OTHER'],
+      ['closes, some time after it cut,', 'r+', cutAndSynced, 'the good+OTHER'],
+      ['syncs', 'r+', (file) => file.write('GOOD', 4).then(() => file.sync()), 'the GOOD text+OTHER'],
+      ['closes after a new mode of', 'r+', (file) => file.chmod(0o600), 'the good text+OTHER'],
+      ['closes after new dates of', 'r+', (file) => file.utimes(1, 2), 'the good text+OTHER'],
+    ])('while the app %s the file', async (_, flags, change, expected) => {
+      const file = await appFs().open(path, flags);
+      let added = 0;
+      host.before = async (method) => {
+        if (method !== 'touch' || host.touches.at(-1) !== true || added++) return;
+        await host.append('/f.txt', '+OTHER');
+      };
+      await change(file);
+      await file.close();
+      expect(added).toBeGreaterThan(0);
+      expect(await host.text('/f.txt')).toBe(expected);
+    });
+
+    it('while the app changes the mode by its path', async () => {
+      host.before = async (method) => {
+        host.before = undefined;
+        if (method === 'touch') await host.append('/f.txt', '+OTHER');
+      };
+      await appFs().chmod(path, 0o600);
+      expect(await host.text('/f.txt')).toBe('the good text+OTHER');
+      expect((await appFs().stat(path)).mode & 0o777).toBe(0o600);
+    });
+
+    it('from a host of before IR-396 too, if it is there when the app closes the file', async () => {
+      host.isOld = true;
+      const file = await appFs().open(path, 'a');
+      await file.write('NEW');
+      await host.append('/f.txt', '+OTHER');
+      await file.chmod(0o600);
+      await file.close();
+      expect(host.touches).toContain(true);
+      expect(await host.text('/f.txt')).toBe('the good textNEW+OTHER');
+      expect((await appFs().stat(path)).mode & 0o777).toBe(0o600);
     });
 
     it('and stores the new mode', async () => {
@@ -551,15 +616,20 @@ describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
     },
   );
 
-  it('cuts a file by metadata that belongs to no open file', async () => {
-    await mounts.get(at)!.touch('/f.txt', new Inode({ size: 3 }));
-    expect(await host.text('/f.txt')).toBe('the');
-  });
+  it.each([new Inode({ size: 3 }), { size: 3 }])(
+    'cuts a file by metadata that belongs to no open file',
+    async (file) => {
+      await mounts.get(at)!.touch('/f.txt', file);
+      expect(host.touches).toEqual([undefined]);
+      expect(await host.text('/f.txt')).toBe('the');
+    },
+  );
 
   it('makes a file longer that the app made longer', async () => {
     const file = await appFs().open(path, 'r+');
     await file.truncate(15);
     await file.close();
+    expect(host.touches).toEqual([undefined]);
     expect(await host.text('/f.txt')).toHaveLength(15);
   });
 
