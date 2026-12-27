@@ -34,12 +34,15 @@
  * 3. The two documents load the SAME bundler entry chunk — an M3 app must run the
  *    same bundler as every other stance, or "M3" quietly becomes a different
  *    product.
+ * 4. Both documents link the brand fonts, and the files are there. Apps name those
+ *    fonts without bringing them, and Hosting answers a missing file with a document,
+ *    so without them every app would show another font and nothing would report it.
  *
  * `node scripts/check-dist-documents.mjs [distDir]`, and `--self-test` proves it
  * fails on each of those faults (a check nobody has watched fail is a check
  * nobody knows works).
  */
-import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -59,6 +62,25 @@ const entryScript = (html) => {
   const m = /<script\s+type="module"\s+src="([^"]+)"/i.exec(html);
   return m ? m[1] : null;
 };
+
+/** The stylesheet of the brand fonts, which both documents link from their own origin. */
+const BRAND_STYLESHEET = 'fonts/brand.css';
+
+/** What is missing of the brand fonts in `distDir`, whose documents are `present`. */
+function brandFontProblems(distDir, present) {
+  const problems = [];
+  for (const [file, html] of present) {
+    if (!html.includes(`<link rel="stylesheet" href="/${BRAND_STYLESHEET}">`)) {
+      problems.push(`NO FONTS in ${file} — it does not link /${BRAND_STYLESHEET}.`);
+    }
+  }
+  const sheet = join(distDir, BRAND_STYLESHEET);
+  if (!existsSync(sheet)) return [...problems, `MISSING ${BRAND_STYLESHEET} — the build did not copy static/fonts.`];
+  for (const [, url] of readFileSync(sheet, 'utf8').matchAll(/url\('([^']+)'\)/g)) {
+    if (!existsSync(join(dirname(sheet), url))) problems.push(`MISSING font ${url}, which ${BRAND_STYLESHEET} names.`);
+  }
+  return problems;
+}
 
 /** The attribute of the stub that `m3.html` puts in place of `RTCPeerConnection`. */
 const WEBRTC_STUB = 'data-m3-webrtc-stub';
@@ -125,6 +147,8 @@ export function checkDistDocuments(distDir, expected) {
     }
   }
 
+  problems.push(...brandFontProblems(distDir, present));
+
   const baseline = present.get('index.html');
   const m3 = present.get('m3.html');
   if (baseline && m3) {
@@ -154,15 +178,22 @@ function selfTest() {
   const doc = (csp) =>
     `<!DOCTYPE html><html><head>${INLINE}${
       csp ? `<meta http-equiv="Content-Security-Policy" content="${csp}" />` : ''
-    }</head><body><script type="module" src="./index.abc123.js"></script></body></html>`;
+    }<link rel="stylesheet" href="/${BRAND_STYLESHEET}"></head><body><script type="module" src="./index.abc123.js"></script></body></html>`;
+
+  const writeFonts = () => {
+    mkdirSync(join(dir, 'fonts'), { recursive: true });
+    writeFileSync(join(dir, BRAND_STYLESHEET), "@font-face { src: url('a.woff2') format('woff2'); }");
+    writeFileSync(join(dir, 'fonts', 'a.woff2'), 'font');
+  };
+  const writeHealthy = () => {
+    writeFileSync(join(dir, 'index.html'), doc(null));
+    writeFileSync(join(dir, 'm3.html'), doc(STRICT));
+  };
 
   const cases = [
     {
       name: 'a healthy artifact set passes',
-      write: () => {
-        writeFileSync(join(dir, 'index.html'), doc(null));
-        writeFileSync(join(dir, 'm3.html'), doc(STRICT));
-      },
+      write: writeHealthy,
       expect: null,
     },
     {
@@ -221,10 +252,35 @@ function selfTest() {
       },
       expect: /DIVERGED entry/,
     },
+    {
+      name: 'a document that does not link the brand fonts is caught',
+      write: () => {
+        writeHealthy();
+        writeFileSync(join(dir, 'm3.html'), doc(STRICT).replace(/<link[^>]*>/, ''));
+      },
+      expect: /NO FONTS in m3\.html/,
+    },
+    {
+      name: 'a missing brand stylesheet is caught',
+      write: () => {
+        writeHealthy();
+        rmSync(join(dir, BRAND_STYLESHEET));
+      },
+      expect: /MISSING fonts\/brand\.css/,
+    },
+    {
+      name: 'a missing font file is caught',
+      write: () => {
+        writeHealthy();
+        rmSync(join(dir, 'fonts', 'a.woff2'));
+      },
+      expect: /MISSING font a\.woff2/,
+    },
   ];
 
   let failed = 0;
   for (const c of cases) {
+    writeFonts();
     c.write();
     const problems = checkDistDocuments(dir, POLICY);
     const joined = problems.join('\n');
@@ -263,5 +319,5 @@ if (problems.length > 0) {
 }
 console.log(
   `✅ dist documents OK — ${REQUIRED_DOCUMENTS.map((d) => d.file).join(', ')} present, ` +
-    'm3.html carries the generated policy, both load the same bundler entry.',
+    'm3.html carries the generated policy, both load the same bundler entry and link the brand fonts.',
 );
