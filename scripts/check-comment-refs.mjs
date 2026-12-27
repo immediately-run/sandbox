@@ -90,6 +90,8 @@ await checkCommentRefs({
     shareSpace: 'a name the comment says never existed',
     'site-main/src/registry/channelBridge.ts': 'a path in site-main, cited cross-repo',
     'site-main/src/registry/protocolHandshake.ts': 'a path in site-main, cited cross-repo',
+    M3_CONNECT_HOSTS: 'a name defined in site-main, cited cross-repo',
+    'site-main/src/security/csp.test.ts': 'a path in site-main, cited cross-repo',
     'site-main/src/trust/m3Document.ts': 'a path in site-main, cited cross-repo',
     SourceControlPanel: 'a name defined in site-main, cited cross-repo',
     sourceMappingURL: 'the source-map comment directive, named in prose (library or platform)',

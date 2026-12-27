@@ -26,9 +26,15 @@
  *
  * WHAT CLOSES THOSE TWO, AND WHERE:
  *  - the `Connection-Allowlist` response header (`buildM3ConnectionAllowlist`)
- *    stops both, on the hardened document and on every document its frame moves
- *    itself to or embeds. Only Chromium is known to have it. In a browser without
- *    it, self-navigation stays open as the browser-parity floor.
+ *    stops both, on every document of the hardened origin and on the `blob:`,
+ *    `data:` and `srcdoc` pages they open. Chromium has it from version 152. No
+ *    other browser is known to have it, and there self-navigation stays open as
+ *    the browser-parity floor.
+ *  - the header doesn't cover the addresses it lists. The frame may move to one, or
+ *    through its redirect to any other address, and a page there has none of these
+ *    policies. Only the `frame-src` of the page that embeds the frame can refuse
+ *    that. So a host must never list an address of `M3_CONNECT_SOURCES` in its
+ *    `frame-src` or `child-src`, nor a wildcard that covers one.
  *  - the stub in `m3.html` replaces `RTCPeerConnection` so that an app gets an
  *    error that names the reason. On its own it is not a boundary: a `blob:` page
  *    or a `srcdoc` child frame has a fresh constructor.
@@ -94,6 +100,9 @@
  * reading the constants out of the modules themselves rather than restating
  * them, so a changed CDN root fails the suite instead of silently breaking
  * every M3 app in production.
+ *
+ * A new host here must also stay out of the host page's `frame-src`: see "What
+ * closes those two" above.
  */
 export const M3_CONNECT_SOURCES: readonly string[] = [
   // This document's own origin: the error overlay re-fetches sources and source
@@ -169,8 +178,9 @@ const toAllowlistItem = (source: string): string | null => {
  * navigation included.
  *
  * - `redirects=allow`: the default refuses every redirect, even to a listed
- *   address, and esm.sh and unpkg redirect version ranges. CSP still refuses a
- *   redirect to an address that is not listed.
+ *   address, and esm.sh and unpkg redirect version ranges. For a fetch, CSP still
+ *   refuses a redirect to an address that is not listed. For a navigation, only the
+ *   embedding page's `frame-src` does.
  * - `webrtc` is not mentioned, because the default blocks it and `webrtc=allow`
  *   reopens the leak.
  */
