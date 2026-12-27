@@ -4,13 +4,14 @@
  * IR-312 — an app's shorter text and its length reach the host in one request. IR-317 — an app can
  * also write with a stream. IR-352 — the stream closes the file that it opened.
  * IR-365 — it keeps the text that was written before it was destroyed.
+ * IR-374 — closing a file keeps the text that others have added since it was opened.
  *
  * This boots the real frame, mounts both of its filesystems over real ports, and saves through the
  * `fs` that app code gets. ZenFS decides what is sent. Only the bundler is a stand-in.
  */
 import { WritableStream } from 'stream/web';
 import { MessageChannel, type MessagePort as NodePort } from 'worker_threads';
-import { InMemory, mounts, type FileSystem } from '@zenfs/core';
+import { InMemory, Inode, mounts, type FileSystem } from '@zenfs/core';
 import { attachFS, Port } from '@zenfs/core/backends/port.js';
 import { withErrno } from 'kerium';
 import { isUnavailableAsset } from '../bundler/transforms/asset/unavailable';
@@ -32,6 +33,7 @@ const wholeFs = () => (globalThis as unknown as { __sandpackSharedFs: Fs }).__sa
 const appFs = () => wholeFs().promises;
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+type Handle = Awaited<ReturnType<Fs['promises']['open']>>;
 const fromParent = (data: Record<string, unknown>, port: NodePort) =>
   window.dispatchEvent(
     new MessageEvent('message', { data, ports: [port as unknown as MessagePort], source: window.parent as Window }),
@@ -245,11 +247,169 @@ describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
     await Promise.all(files.map((file) => file.close()));
   });
 
+  describe('keeps the text that somebody else added', () => {
+    it.each<[string, string, (file: Handle) => Promise<unknown>, string]>([
+      ['adding to its end', 'a', (file) => file.write('NEW'), 'the good textNEW+OTHER'],
+      ['emptying it', 'w', (file) => file.write('NEW'), 'NEW+OTHER'],
+      ['cutting it', 'r+', (file) => file.truncate(8).then(() => file.sync()), 'the good+OTHER'],
+    ])('after %s', async (_, flags, change, expected) => {
+      const file = await appFs().open(path, flags);
+      await change(file);
+      await host.append('/f.txt', '+OTHER');
+      await file.close();
+      expect(await host.text('/f.txt')).toBe(expected);
+    });
+
+    it.each<[string, (file: Handle) => Promise<unknown>, string]>([
+      ['a write into the middle', (file) => file.write('GOOD', 4), 'the GOOD text+OTHER'],
+      ['a new mode', (file) => file.chmod(0o600), 'the good text+OTHER'],
+    ])('before %s', async (_, change, expected) => {
+      const file = await appFs().open(path, 'r+');
+      await host.append('/f.txt', '+OTHER');
+      await change(file);
+      await file.close();
+      expect(await host.text('/f.txt')).toBe(expected);
+    });
+
+    it('and stores the new mode', async () => {
+      await appFs().chmod(path, 0o644);
+      const file = await appFs().open(path, 'r+');
+      await host.append('/f.txt', '+OTHER');
+      await file.chmod(0o600);
+      await file.close();
+      expect((await appFs().stat(path)).mode & 0o777).toBe(0o600);
+    });
+
+    it('and adds the next text behind it, once the file was synced', async () => {
+      const file = await appFs().open(path, 'a');
+      await file.write('NEW');
+      await host.append('/f.txt', '+OTHER');
+      await file.sync();
+      await file.write('!');
+      await file.close();
+      expect(await host.text('/f.txt')).toBe('the good textNEW+OTHER!');
+    });
+  });
+
+  it.each([13, 15])(
+    'cuts a file to the %i bytes that the app asked for, also if it knew of no more',
+    async (length) => {
+      const file = await appFs().open(path, 'r+');
+      await host.append('/f.txt', '+OTHER');
+      await file.truncate(length);
+      await file.close();
+      expect(await host.text('/f.txt')).toBe('the good text+OTHER'.slice(0, length));
+    },
+  );
+
+  it('cuts a file by metadata that belongs to no open file', async () => {
+    await mounts.get(at)!.touch('/f.txt', new Inode({ size: 3 }));
+    expect(await host.text('/f.txt')).toBe('the');
+  });
+
+  it('makes a file longer that the app made longer', async () => {
+    const file = await appFs().open(path, 'r+');
+    await file.truncate(15);
+    await file.close();
+    expect(await host.text('/f.txt')).toHaveLength(15);
+  });
+
+  it('keeps a text that is on its way while the file is synced', async () => {
+    const file = await appFs().open(path, 'a');
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    // The host stores the text after it has told its length, and before it takes one.
+    host.before = async (method) => {
+      if (method === 'write') return held;
+      release();
+      await settle();
+    };
+    const written = file.write('NEW');
+    await file.sync();
+    await written;
+    await file.close();
+    expect(await host.text('/f.txt')).toBe('the good textNEW');
+  });
+
+  it('cuts a file that the app cut while it was being synced', async () => {
+    const file = await appFs().open(path, 'r+');
+    await file.chmod(0o600);
+    const synced = file.sync();
+    await file.truncate(3);
+    await synced;
+    await file.close();
+    expect(await host.text('/f.txt')).toBe('the');
+  });
+
+  describe('after a refused write, closing the file', () => {
+    const refusedWrite = async (file: Handle, meanwhile?: () => Promise<unknown>) => {
+      host.before = (method) => {
+        if (method === 'write') throw refusal();
+      };
+      const written = expect(file.write('NEW')).rejects.toMatchObject({ code: 'EIO' });
+      await meanwhile?.();
+      await written;
+      host.before = undefined;
+    };
+
+    it.each(['w', 'a', 'r+'])('leaves the old text of one opened with `%s`', async (flags) => {
+      const file = await appFs().open(path, flags);
+      await refusedWrite(file);
+      await file.close();
+      expect(await host.text('/f.txt')).toBe('the good text');
+    });
+
+    it('cuts one that the app cut since', async () => {
+      const file = await appFs().open(path, 'r+');
+      await refusedWrite(file);
+      await file.truncate(8);
+      await file.close();
+      expect(await host.text('/f.txt')).toBe('the good');
+      const other = await appFs().open(path, 'r+');
+      await refusedWrite(other, () => other.truncate(5));
+      await other.close();
+      expect(await host.text('/f.txt')).toBe('the g');
+    });
+
+    it.each<[string, (file: Handle) => Promise<unknown>, object]>([
+      ['mode', (file) => file.chmod(0o606), { mode: 0o100606 }],
+      ['owner', (file) => file.chown(5, 6), { uid: 5, gid: 6 }],
+      ['date', (file) => file.utimes(1, 2000), { mtimeMs: 2000 }],
+    ])('stores a %s that was set since', async (_, change, expected) => {
+      const file = await appFs().open(`${at}/changed.txt`, 'w');
+      await refusedWrite(file);
+      await change(file);
+      await file.close();
+      expect(await appFs().stat(`${at}/changed.txt`)).toMatchObject(expected);
+      await appFs().unlink(`${at}/changed.txt`);
+    });
+
+    it('cuts one whose last change was a `truncate` that was refused', async () => {
+      const file = await appFs().open(path, 'r+');
+      await file.truncate(8);
+      await expect(file.truncate(-1)).rejects.toMatchObject({ code: 'EINVAL' });
+      await file.close();
+      expect(await host.text('/f.txt')).toBe('the good');
+    });
+
+    it('cuts one that was written again', async () => {
+      const file = await appFs().open(path, 'w');
+      await refusedWrite(file);
+      await file.write('ABC', 0);
+      await file.close();
+      expect(await host.text('/f.txt')).toBe('ABC');
+    });
+  });
+
   it('does not take a write that set no date for the file that was cut before', async () => {
     const file = await appFs().open(path, 'r+');
     await file.truncate(3);
     await mounts.get(at)!.write('/f.txt', Buffer.from('!'), 13);
-    expect(host.writes).toEqual([['!', 13]]);
+    await file.write('T', 0);
+    expect(host.writes).toEqual([
+      ['!', 13],
+      ['T', 0, 3],
+    ]);
     await file.close();
   });
 });
@@ -393,6 +553,19 @@ describe.each(['/app', '/mnt/abc'] as const)('a stream to %s', (at) => {
     expect(Boolean(await written)).toBe(isRefused);
     await closed;
     expect(await text()).toBe(expected);
+  });
+
+  it.each<[string, (out: ReturnType<Fs['createWriteStream']>) => unknown]>([
+    ['end', (out) => out.end()],
+    ['destroy', (out) => out.destroy()],
+  ])('keeps the text that somebody else added before `%s`', async (_, stop) => {
+    const out = wholeFs().createWriteStream(path, { flags: 'a' } as never);
+    const closed = new Promise((resolve) => out.on('close', resolve));
+    await new Promise((resolve) => out.write(Buffer.from('NEW'), resolve));
+    await host.append('/s.txt', '+OTHER');
+    stop(out);
+    await closed;
+    expect(await text()).toBe('the good textNEW+OTHER');
   });
 
   it('writes to the open file that it was made for, when two of one path are open', async () => {
