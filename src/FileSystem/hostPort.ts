@@ -34,8 +34,8 @@ interface OpenFile {
   /** Whether it was cut and the host has stored neither that nor a write since. The host then still
    *  has the old text whole, and keeps it if the next write is refused. */
   cut: boolean;
-  /** Whether the app has made it longer, and the host has stored a write since. A length that comes
-   *  with a write can only cut, so the host may not have this one yet. */
+  /** Whether the app has set a length beyond the end of a write that the host has stored since. The
+   *  host may not have that length: with a write it can only cut. Or another open file cut it shorter. */
   isLonger: boolean;
   /** Where the text ends that was stored since the app last set the length. If the app has the file
    *  open twice, the other one may have cut that text since. */
@@ -46,13 +46,6 @@ interface OpenFile {
   /** The writes that the host hasn't answered yet, by where their text ends. A new set each time the
    *  app sets the length, which the older ones no longer change. */
   underway: Set<{ end: number }>;
-}
-
-interface PendingWrite {
-  length?: number;
-  stored: () => boolean;
-  hostHas: (size: number) => void;
-  refused: () => void;
 }
 
 /**
@@ -90,9 +83,8 @@ class OpenFiles {
   }
 
   /** For a write that ends at `end`: the length that the host doesn't have yet, if any, and what to
-   *  call with its answer. `stored` says whether to ask for the host's size and call `hostHas` too:
-   *  another open file may have cut the file shorter than that length. */
-  writing(end: number): PendingWrite | undefined {
+   *  call with its answer. */
+  writing(end: number): { length?: number; stored: () => void; refused: () => void } | undefined {
     if (!this.current) return undefined;
     const { file, before } = this.current;
     this.current = undefined;
@@ -106,16 +98,12 @@ class OpenFiles {
       stored: () => {
         underway.delete(write);
         file.atHost = Math.min(length ?? Infinity, Math.max(file.atHost, end));
-        if (file.underway !== underway) return false; // the length was set again meanwhile
+        if (file.underway !== underway) return; // the length was set again meanwhile
         file.length = Math.max(file.length, end);
         file.written = Math.max(file.written, end);
         file.cut = false;
-        file.isLonger ||= length !== undefined && length > file.atHost;
+        file.isLonger ||= length !== undefined && length > end;
         setSize(file, lengthOf(file)); // it may still count a refused write
-        return length !== undefined && length > end && !file.isLonger;
-      },
-      hostHas: (size) => {
-        if (size < length!) file.isLonger = true;
       },
       refused: () => {
         underway.delete(write);
@@ -240,10 +228,7 @@ class HostPortFS extends PortFS {
       file?.refused();
       throw e;
     }
-    if (!file?.stored()) return;
-    // The text is stored, so a failure here must not look like a refused write.
-    const size = await this.sizeAtHost(path).catch(() => undefined);
-    if (size !== undefined) file.hostHas(size);
+    file?.stored();
   }
 }
 

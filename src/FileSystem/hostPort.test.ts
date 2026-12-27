@@ -63,7 +63,7 @@ function serve() {
     before: undefined as ((method: 'write' | 'touch', text?: string) => void | Promise<void>) | undefined,
     /** Called before each read. It may refuse it. */
     beforeRead: undefined as (() => void) | undefined,
-    /** Called when it knows how long a file is, and hasn't said so yet. It may refuse it. */
+    /** Called when it knows how long a file is, and hasn't said so yet. */
     onStat: undefined as (() => void | Promise<void>) | undefined,
     text: async (path: string) => {
       const data = new Uint8Array((await store.stat(path)).size);
@@ -680,12 +680,9 @@ describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
       expect(await host.text('/f.txt')).toMatch(/^NMOREood text[^]{7}$/);
     });
 
-    it.each<[string, (file: Handle) => Promise<unknown>]>([
-      ['it was synced', (file) => file.sync()],
-      ['the app cut it again', (file) => file.truncate(5).then(() => file.write('NEW', 0))],
-    ])('but not once more after %s', async (_, change) => {
+    it('but not once more after it was synced', async () => {
       const file = await longer();
-      await change(file);
+      await file.sync();
       await appFs().truncate(path, 3);
       await file.chmod(0o600);
       await file.close();
@@ -773,25 +770,19 @@ describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
       expect(await host.text('/f.txt')).toBe('the gNEW text');
     });
 
-    it('and gets the length that one set, if the other one had cut it shorter', async () => {
+    it.each<[string, (file: Handle, shorter: Handle) => Promise<unknown>]>([
+      ['is closed before it writes', (file, shorter) => shorter.close().then(() => file.write('N', 0))],
+      ['is closed after it writes', (file, shorter) => file.write('N', 0).then(() => shorter.close())],
+      ['is closed together with it', (file, shorter) => file.write('N', 0).then(() => void shorter.close())],
+      ['writes after it', (file, shorter) => file.write('N', 0).then(() => shorter.write('N', 0))],
+    ])('and gets the length that one set, if the other one cut it shorter and %s', async (_, save) => {
       const file = await appFs().open(path, 'r+');
-      await (await cut()).close();
+      const shorter = await cut();
       await file.truncate(10);
-      await file.write('N', 0);
+      await save(file, shorter);
       await file.close();
+      await shorter.close().catch(() => undefined); // it may be closed already
       expect(await host.text('/f.txt')).toMatch(/^Nhe[^]{7}$/);
-    });
-
-    it('and a write that is stored succeeds, even if the host then fails to say how long the file is', async () => {
-      const file = await appFs().open(path, 'r+');
-      await file.truncate(10);
-      host.onStat = () => {
-        throw refusal();
-      };
-      await file.write('NEW', 0);
-      host.onStat = undefined;
-      await file.close();
-      expect(await host.text('/f.txt')).toBe('NEW good t');
     });
   });
 
@@ -799,7 +790,6 @@ describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
   it.each<[string, (file: Handle) => Promise<unknown>]>([
     ['closed', (file) => file.write('A', 0).then(() => file.close())],
     ['synced', (file) => file.write('A', 0).then(() => file.sync())],
-    ['cut and written', (file) => file.truncate(10).then(() => file.write('A', 0))],
   ])('ends when the file is %s while the app cuts it again and again through another open file', async (_, save) => {
     const file = await appFs().open(path, 'r+');
     const other = await appFs().open(path, 'r+');
@@ -818,10 +808,11 @@ describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
     expect(first).toBe('saved');
   });
 
-  it('asks for the length only when it closes the file, if the text ends there', async () => {
-    const file = await appFs().open(path, 'w');
+  it('asks for the length only when it closes the file', async () => {
+    const file = await appFs().open(path, 'r+');
     host.onStat = jest.fn();
-    await file.write('NEW');
+    await file.truncate(10);
+    await file.write('NEW', 0);
     expect(host.onStat).not.toHaveBeenCalled();
     host.onStat = undefined;
     await file.close();
