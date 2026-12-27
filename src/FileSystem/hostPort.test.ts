@@ -633,6 +633,57 @@ describe.each(['/app', '/mnt/abc'] as const)('a save to %s', (at) => {
     expect(await host.text('/f.txt')).toHaveLength(15);
   });
 
+  // A length that comes with a write can only cut, so the `touch` still has to make the file longer.
+  // (This store may show text there that was cut before.)
+  describe('makes a file as long as the app made it before a write', () => {
+    const longer = async () => {
+      const file = await appFs().open(path, 'r+');
+      await file.truncate(20);
+      await file.write('NEW', 0);
+      return file;
+    };
+
+    it('when it is closed, and only once', async () => {
+      const file = await longer();
+      await file.sync();
+      await host.append('/f.txt', '+OTHER');
+      await file.chmod(0o600);
+      await file.close();
+      expect(host.touches).toEqual([undefined, true]);
+      expect(await host.text('/f.txt')).toMatch(/^NEW good text[^]{7}\+OTHER$/);
+    });
+
+    it('also after a refused write', async () => {
+      const file = await longer();
+      host.before = (method) => {
+        if (method === 'write') throw withErrno('EIO');
+      };
+      await expect(file.write('MORE', 20)).rejects.toThrow();
+      await file.close();
+      expect(await host.text('/f.txt')).toMatch(/^NEW good text[^]{7}$/);
+    });
+
+    it.each<[string, (file: Handle) => Promise<unknown>]>([
+      ['it was synced', (file) => file.sync()],
+      ['the app cut it again', (file) => file.truncate(5).then(() => file.write('NEW', 0))],
+    ])('but not once more after %s', async (_, change) => {
+      const file = await longer();
+      await change(file);
+      await appFs().truncate(path, 3);
+      await file.chmod(0o600);
+      await file.close();
+      expect(await host.text('/f.txt')).toBe('NEW');
+    });
+
+    it('unless it is that long by now', async () => {
+      const file = await longer();
+      await host.append('/f.txt', '+MUCH+LONGER');
+      await file.close();
+      expect(host.touches).toEqual([true]);
+      expect(await host.text('/f.txt')).toBe('NEW good text+MUCH+LONGER');
+    });
+  });
+
   it('keeps a text that is on its way while the file is synced', async () => {
     const file = await appFs().open(path, 'a');
     let release!: () => void;

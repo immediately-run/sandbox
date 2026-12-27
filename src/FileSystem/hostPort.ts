@@ -34,6 +34,9 @@ interface OpenFile {
   /** Whether it was cut and the host has stored neither that nor a write since. The host then still
    *  has the old text whole, and keeps it if the next write is refused. */
   cut: boolean;
+  /** Whether the app has made it longer, and the host has stored a write since. A length that comes
+   *  with a write can only cut, so the host may not have this one yet. */
+  isLonger: boolean;
   /** Whether a write since that cut was refused that reached the new end of the file. The host knows
    *  a refused write by its end, so after a shorter one it stores the cut. */
   refused: boolean;
@@ -56,7 +59,8 @@ class OpenFiles {
 
   observe(inode: Inode): Inode {
     const { size } = inode;
-    const file = { inode, size, length: size, atHost: size, cut: false, refused: false, underway: new Set<never>() };
+    const unchanged = { cut: false, isLonger: false, refused: false, underway: new Set<never>() };
+    const file = { inode, size, length: size, atHost: size, ...unchanged };
     this.files.set(inode, file);
     const date = Object.getOwnPropertyDescriptor(inode, 'ctimeMs')!;
     Object.defineProperty(inode, 'ctimeMs', {
@@ -65,7 +69,8 @@ class OpenFiles {
         date.set!.call(inode, value);
         this.current = { file, before: { ...file } };
         // The app has set the length. If a write follows, `writing` takes this back.
-        Object.assign(file, { size: inode.size, length: inode.size, cut: true, refused: false, underway: new Set() });
+        const { size } = inode;
+        Object.assign(file, { size, length: size, cut: true, isLonger: false, refused: false, underway: new Set() });
         // A later write that sets no date must not be taken for one of this file.
         queueMicrotask(() => (this.current = undefined));
       },
@@ -92,6 +97,7 @@ class OpenFiles {
         if (file.underway !== underway) return; // the length was set again meanwhile
         file.length = Math.max(file.length, end);
         file.cut = false;
+        file.isLonger ||= length !== undefined && length > file.atHost;
         setSize(file, lengthOf(file)); // it may still count a refused write
       },
       refused: () => {
@@ -110,6 +116,12 @@ class OpenFiles {
   isUncut(metadata: object): boolean {
     const file = this.files.get(metadata);
     return !!file && !file.cut && file.atHost <= lengthOf(file);
+  }
+
+  /** Whether the host, which has `size` bytes, still has to make the file longer. */
+  isTooShort(metadata: object, size: number): boolean {
+    const file = this.files.get(metadata)!;
+    return file.isLonger && size < file.length;
   }
 
   /** The host has `size` bytes, and maybe more soon: a write can still be on its way. */
@@ -134,7 +146,7 @@ class OpenFiles {
         return;
       }
       file.atHost = size;
-      if (isNewest) file.cut = false;
+      if (isNewest) file.cut = file.isLonger = false;
     };
   }
 }
@@ -158,12 +170,15 @@ class HostPortFS extends PortFS {
   }
 
   async touch(...[path, metadata]: Parameters<PortFS['touch']>): Promise<void> {
+    const keepsLength: true[] = [];
     if (this.files.isUncut(metadata)) {
       const { size } = await super.stat(path);
       // The app may have cut the file meanwhile.
-      if (this.files.isUncut(metadata)) this.files.grow(metadata, size);
+      if (this.files.isUncut(metadata)) {
+        if (!this.files.isTooShort(metadata, size)) keepsLength.push(true);
+        this.files.grow(metadata, size);
+      }
     }
-    const keepsLength = this.files.isUncut(metadata) ? [true] : [];
     const stored = this.files.touching(metadata);
     // As ZenFS's own `touch`, which passes two arguments on.
     const { buffer, byteOffset, byteLength } = metadata instanceof Inode ? metadata : new Inode(metadata);
