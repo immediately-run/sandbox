@@ -50,6 +50,21 @@ it is the same set of checks CI enforces (the lint + build jobs), so a local gre
 equals a green CI. (Ways of working §4: the local verify gate must equal the deploy
 gate — one `npm run verify` per repo.)
 
+## Workers
+
+`workers/` has the Cloudflare Workers `sandbox` and `sandbox-m3`, which will replace the two Firebase
+Hosting sites. Both serve `dist/`. Until then `firebase.json` stays, and a test holds the two alike.
+
+1. `npm run build`
+2. `npm run test:workers` starts each Worker with `wrangler dev` and the built files.
+3. `npx wrangler dev --config workers/sandbox/wrangler.toml` serves one of them. Run it in this directory.
+
+`workers/headers.ts` is the header table, where the first row that matches wins. A change to a
+`wrangler.toml` needs the same change in `bindings.allow.json` ([why](scripts/bindings.md)).
+
+Workers takes no file over 25 MiB. The bundler's source map is larger, so
+`scripts/build-worker-assets.mjs` leaves the text of the packages out of it.
+
 ## Fonts
 
 `static/fonts/` has the brand fonts: Gabarito, Public Sans, Space Mono, Geist and Geist Mono.

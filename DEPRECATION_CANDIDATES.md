@@ -158,9 +158,8 @@ No additional candidates.
 
 - `.parcelrc` — live build config (extends `@parcel/config-default`, wires
   `parcel-reporter-static-files-copy`). Keep.
-- `static/_headers` — copied into `dist/` by the parcel reporter; Firebase applies the
-  `Cache-Control` headers. Keep.
-- `firebase.json` / `.firebaserc` — the live deploy config. Keep.
+- `firebase.json` / `.firebaserc` — the live deploy config. Keep. (`workers/` has the same headers
+  and fallbacks for Cloudflare, which does not serve these sites yet. Verified on 2026-12-30.)
 
 ---
 

@@ -19,7 +19,18 @@ export default [
     // R3-1083 paramValidators principle); their eslint-disable directives
     // serve other consumers' configs, so linting them here only misfires
     // ESLint 9's unused-directive report.
-    ignores: ['dist/', 'dist-dev/', 'fixture/', 'node_modules/', '.parcel-cache/', '.parcel-cache-dev/', 'public/', '**/*.generated.ts'],
+    ignores: [
+      'dist/',
+      'dist-dev/',
+      'dist-workers/',
+      '**/.wrangler/',
+      'fixture/',
+      'node_modules/',
+      '.parcel-cache/',
+      '.parcel-cache-dev/',
+      'public/',
+      '**/*.generated.ts',
+    ],
   },
   {
     name: 'sandbox/base (carry-over of .eslintrc.js)',
@@ -33,6 +44,12 @@ export default [
     rules: {
       'no-console': ['error', { allow: ['warn', 'error'] }],
     },
+  },
+  {
+    // Workers Logs keeps what a Worker prints, and a request has cookies, tokens and addresses.
+    name: 'a Worker logs nothing',
+    files: ['workers/**/*.ts'],
+    rules: { 'no-console': 'error' },
   },
   {
     name: 'type-aware (R3-1081)',

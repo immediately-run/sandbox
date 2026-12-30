@@ -1,6 +1,8 @@
 node_modules
 dist
 dist-dev
+dist-workers
+.wrangler
 .parcel-cache
 .parcel-cache-dev
 .parcel-cache-worker

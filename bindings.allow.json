@@ -1,1 +1,90 @@
-{ "configs": {} }
+{
+  "configs": {
+    "workers/sandbox-m3/wrangler.toml": {
+      "name": "sandbox-m3",
+      "main": "worker.ts",
+      "compatibility_date": "2026-09-01",
+      "compatibility_flags": [
+        "global_fetch_strictly_public"
+      ],
+      "workers_dev": false,
+      "preview_urls": false,
+      "build": {
+        "command": "node scripts/build-worker-assets.mjs sandbox-m3"
+      },
+      "assets": {
+        "directory": "../../dist-workers/sandbox-m3",
+        "binding": "ASSETS",
+        "run_worker_first": true,
+        "html_handling": "none",
+        "not_found_handling": "none"
+      },
+      "observability": {
+        "enabled": true,
+        "head_sampling_rate": 1,
+        "redact_query_string": true,
+        "logs": {
+          "enabled": true,
+          "head_sampling_rate": 1,
+          "invocation_logs": false
+        },
+        "traces": {
+          "enabled": false
+        },
+        "issues": {
+          "enabled": false
+        }
+      },
+      "env": {
+        "staging": {
+          "name": "sandbox-m3-staging",
+          "workers_dev": false,
+          "preview_urls": false
+        }
+      }
+    },
+    "workers/sandbox/wrangler.toml": {
+      "name": "sandbox",
+      "main": "worker.ts",
+      "compatibility_date": "2026-09-01",
+      "compatibility_flags": [
+        "global_fetch_strictly_public"
+      ],
+      "workers_dev": false,
+      "preview_urls": false,
+      "build": {
+        "command": "node scripts/build-worker-assets.mjs sandbox"
+      },
+      "assets": {
+        "directory": "../../dist-workers/sandbox",
+        "binding": "ASSETS",
+        "run_worker_first": true,
+        "html_handling": "none",
+        "not_found_handling": "none"
+      },
+      "observability": {
+        "enabled": true,
+        "head_sampling_rate": 1,
+        "redact_query_string": true,
+        "logs": {
+          "enabled": true,
+          "head_sampling_rate": 1,
+          "invocation_logs": false
+        },
+        "traces": {
+          "enabled": false
+        },
+        "issues": {
+          "enabled": false
+        }
+      },
+      "env": {
+        "staging": {
+          "name": "sandbox-staging",
+          "workers_dev": false,
+          "preview_urls": false
+        }
+      }
+    }
+  }
+}
