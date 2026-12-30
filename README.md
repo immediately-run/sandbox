@@ -52,6 +52,8 @@ gate — one `npm run verify` per repo.)
 
 ## Fonts
 
-```
-cp -r /Users/neumark/git/sandpack-test/my-app/node_modules/@fontsource/roboto/files ./dist/
-```
+`static/fonts/` has the brand fonts: Gabarito, Public Sans, Space Mono, Geist and Geist Mono.
+The build copies it to `/fonts/`, and `index.html` and `m3.html` link `/fonts/brand.css`. So an
+app names a font in `font-family` and loads nothing, and the policy of `m3.html` stays as it is.
+A frame has an opaque origin, so `firebase.json` allows every origin to read the folder.
+Any other font comes with the app that wants it.
