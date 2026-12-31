@@ -34,17 +34,23 @@
  * 3. The two documents load the SAME bundler entry chunk — an M3 app must run the
  *    same bundler as every other stance, or "M3" quietly becomes a different
  *    product.
- * 4. No other document that loads that chunk is deployed to the hardened site. An app
- *    can move its frame there, and would run again without what only `m3.html` has.
+ * 4. Both documents link the brand fonts, and the files are there. Apps name those
+ *    fonts without bringing them, and Hosting answers a missing file with a document,
+ *    so without them every app would show another font and nothing would report it.
+ * 5. No other deployed HTML file on the hardened site mentions the entry chunk's
+ *    filename. This is a conservative build check, not an audit of executable references.
  *
  * `node scripts/check-dist-documents.mjs [distDir]`, and `--self-test` proves it
  * fails on each of those faults (a check nobody has watched fail is a check
  * nobody knows works).
  */
-import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+// Use the pinned Hosting CLI's deployment file selection, including its ignore globs.
+import { listFiles } from 'firebase-tools/lib/listFiles.js';
 
 import { readMetaCsp, strictPolicyFor } from './harden-m3-document.mjs';
 
@@ -61,6 +67,25 @@ const entryScript = (html) => {
   const m = /<script\s+type="module"\s+src="([^"]+)"/i.exec(html);
   return m ? m[1] : null;
 };
+
+/** The stylesheet of the brand fonts, which both documents link from their own origin. */
+const BRAND_STYLESHEET = 'fonts/brand.css';
+
+/** What is missing of the brand fonts in `distDir`, whose documents are `present`. */
+function brandFontProblems(distDir, present) {
+  const problems = [];
+  for (const [file, html] of present) {
+    if (!html.includes(`<link rel="stylesheet" href="/${BRAND_STYLESHEET}">`)) {
+      problems.push(`NO FONTS in ${file} — it does not link /${BRAND_STYLESHEET}.`);
+    }
+  }
+  const sheet = join(distDir, BRAND_STYLESHEET);
+  if (!existsSync(sheet)) return [...problems, `MISSING ${BRAND_STYLESHEET} — the build did not copy static/fonts.`];
+  for (const [, url] of readFileSync(sheet, 'utf8').matchAll(/url\('([^']+)'\)/g)) {
+    if (!existsSync(join(dirname(sheet), url))) problems.push(`MISSING font ${url}, which ${BRAND_STYLESHEET} names.`);
+  }
+  return problems;
+}
 
 /** The attribute of the stub that `m3.html` puts in place of `RTCPeerConnection`. */
 const WEBRTC_STUB = 'data-m3-webrtc-stub';
@@ -133,6 +158,8 @@ export function checkDistDocuments(distDir, expected, notDeployed) {
     }
   }
 
+  problems.push(...brandFontProblems(distDir, present));
+
   const baseline = present.get('index.html');
   const m3 = present.get('m3.html');
   if (baseline && m3) {
@@ -150,14 +177,13 @@ export function checkDistDocuments(distDir, expected, notDeployed) {
 
   const bundler = m3 && entryScript(m3);
   if (bundler) {
-    const others = readdirSync(distDir, { recursive: true }).filter(
-      (file) => file.endsWith('.html') && file !== 'm3.html' && !notDeployed.includes(file),
-    );
+    const others = listFiles(distDir, notDeployed).filter((file) => file.endsWith('.html') && file !== 'm3.html');
+    const filename = basename(bundler);
     for (const file of others) {
-      if (!readFileSync(join(distDir, file), 'utf8').includes(basename(bundler))) continue;
+      if (!readFileSync(join(distDir, file), 'utf8').includes(filename)) continue;
       problems.push(
-        `EXPOSED ${file} — it starts the bundler, and the hardened site would serve it without the WebRTC stub ` +
-          "and the strict script-src of m3.html. Add it to that site's `ignore` and `redirects` in firebase.json.",
+        `ENTRY FILENAME in ${file} — only m3.html may mention ${filename} in HTML deployed to the hardened site. ` +
+          'Remove the reference or exclude the document from that site in firebase.json.',
       );
     }
   }
@@ -183,92 +209,107 @@ function selfTest() {
   const doc = (csp) =>
     `<!DOCTYPE html><html><head>${INLINE}${
       csp ? `<meta http-equiv="Content-Security-Policy" content="${csp}" />` : ''
-    }</head><body><script type="module" src="./index.abc123.js"></script></body></html>`;
+    }<link rel="stylesheet" href="/${BRAND_STYLESHEET}"></head><body><script type="module" src="./index.abc123.js"></script></body></html>`;
+
+  const writeFonts = () => {
+    mkdirSync(join(dir, 'fonts'), { recursive: true });
+    writeFileSync(join(dir, BRAND_STYLESHEET), "@font-face { src: url('a.woff2') format('woff2'); }");
+    writeFileSync(join(dir, 'fonts', 'a.woff2'), 'font');
+  };
+  const writeHealthy = () => {
+    writeFileSync(join(dir, 'index.html'), doc(null));
+    writeFileSync(join(dir, 'm3.html'), doc(STRICT));
+  };
 
   const cases = [
     {
       name: 'a healthy artifact set passes',
-      write: () => {
-        writeFileSync(join(dir, 'index.html'), doc(null));
-        writeFileSync(join(dir, 'm3.html'), doc(STRICT));
-      },
       expect: null,
     },
     {
       name: 'a MISSING m3.html is caught (the R3-354 finding)',
-      write: () => {
-        writeFileSync(join(dir, 'index.html'), doc(null));
-        rmSync(join(dir, 'm3.html'), { force: true });
-      },
+      write: () => rmSync(join(dir, 'm3.html')),
       expect: /MISSING m3\.html/,
     },
     {
       name: 'an m3.html with NO policy is caught',
-      write: () => {
-        writeFileSync(join(dir, 'index.html'), doc(null));
-        writeFileSync(join(dir, 'm3.html'), doc(null));
-      },
+      write: () => writeFileSync(join(dir, 'm3.html'), doc(null)),
       expect: /UNPROTECTED m3\.html/,
     },
     {
       name: 'an m3.html with a STALE policy is caught',
-      write: () => {
-        writeFileSync(join(dir, 'index.html'), doc(null));
-        writeFileSync(join(dir, 'm3.html'), doc("default-src 'none'"));
-      },
+      write: () => writeFileSync(join(dir, 'm3.html'), doc("default-src 'none'")),
       expect: /STALE m3\.html/,
     },
     {
       name: 'an m3.html with a script before its stub and its guard is caught',
-      write: () => {
-        writeFileSync(join(dir, 'index.html'), doc(null));
-        writeFileSync(join(dir, 'm3.html'), doc(STRICT).replace(STUB, `<script src="./early.js"></script>${STUB}`));
-      },
+      write: () =>
+        writeFileSync(join(dir, 'm3.html'), doc(STRICT).replace(STUB, `<script src="./early.js"></script>${STUB}`)),
       expect: /UNGUARDED m3\.html/,
     },
     {
       name: 'an m3.html whose script-src was never tightened is caught',
-      write: () => {
-        writeFileSync(join(dir, 'index.html'), doc(null));
-        writeFileSync(join(dir, 'm3.html'), doc(POLICY));
-      },
+      write: () => writeFileSync(join(dir, 'm3.html'), doc(POLICY)),
       expect: /STALE m3\.html/,
     },
     {
       name: 'an m3.html whose hash does not match its inline script is caught',
-      write: () => {
-        writeFileSync(join(dir, 'index.html'), doc(null));
-        writeFileSync(join(dir, 'm3.html'), doc(STRICT).replace('stub()', 'other()'));
-      },
+      write: () => writeFileSync(join(dir, 'm3.html'), doc(STRICT).replace('stub()', 'other()')),
       expect: /STALE m3\.html/,
     },
     {
       name: 'two documents on DIFFERENT bundlers are caught',
-      write: () => {
-        writeFileSync(join(dir, 'index.html'), doc(null));
-        writeFileSync(join(dir, 'm3.html'), doc(STRICT).replace('./index.abc123.js', './other.def456.js'));
-      },
+      write: () => writeFileSync(join(dir, 'm3.html'), doc(STRICT).replace('./index.abc123.js', './other.def456.js')),
       expect: /DIVERGED entry/,
     },
     {
       name: 'an index.html that the hardened site would serve is caught',
-      write: () => {
-        writeFileSync(join(dir, 'index.html'), doc(null));
-        writeFileSync(join(dir, 'm3.html'), doc(STRICT));
-      },
       notDeployed: [],
-      expect: /EXPOSED index\.html/,
+      expect: /ENTRY FILENAME in index\.html/,
     },
     {
       name: 'a NEW document that starts the bundler is caught',
       write: () => writeFileSync(join(dir, 'other.html'), doc(null)),
-      expect: /EXPOSED other\.html/,
+      expect: /ENTRY FILENAME in other\.html/,
+    },
+    {
+      name: 'an HTML-named directory and files matched by Hosting ignore globs are not scanned',
+      write: () => {
+        mkdirSync(join(dir, 'examples.html'));
+        mkdirSync(join(dir, 'nested', 'types'), { recursive: true });
+        writeFileSync(join(dir, 'nested', 'types', 'notes.html'), doc(null));
+      },
+      notDeployed: ['index.html', '**/types/**'],
+      expect: null,
+    },
+    {
+      name: 'even a non-executable mention of the entry filename is reported as a mention',
+      write: () => writeFileSync(join(dir, 'notes.html'), '<p>index.abc123.js</p>'),
+      expect: /ENTRY FILENAME in notes\.html — only m3\.html may mention index\.abc123\.js/,
+    },
+    {
+      name: 'a document that does not link the brand fonts is caught',
+      write: () => writeFileSync(join(dir, 'm3.html'), doc(STRICT).replace(/<link[^>]*>/, '')),
+      expect: /NO FONTS in m3\.html/,
+    },
+    {
+      name: 'a missing brand stylesheet is caught',
+      write: () => rmSync(join(dir, BRAND_STYLESHEET)),
+      expect: /MISSING fonts\/brand\.css/,
+    },
+    {
+      name: 'a missing font file is caught',
+      write: () => rmSync(join(dir, 'fonts', 'a.woff2')),
+      expect: /MISSING font a\.woff2/,
     },
   ];
 
   let failed = 0;
   for (const c of cases) {
-    c.write();
+    rmSync(dir, { recursive: true });
+    writeFonts();
+    writeHealthy();
+    c.write?.();
     const problems = checkDistDocuments(dir, POLICY, c.notDeployed ?? ['index.html']);
     const joined = problems.join('\n');
     const ok = c.expect ? c.expect.test(joined) : problems.length === 0;
@@ -306,6 +347,6 @@ if (problems.length > 0) {
 }
 console.log(
   `✅ dist documents OK — ${REQUIRED_DOCUMENTS.map((d) => d.file).join(', ')} present, ` +
-    'm3.html carries the generated policy, both load the same bundler entry, ' +
-    'and the hardened site serves no other document that starts it.',
+    'm3.html carries the generated policy, both load the same bundler entry and link the brand fonts. ' +
+    'No other HTML file selected for the hardened site mentions the entry filename.',
 );

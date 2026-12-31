@@ -22,6 +22,7 @@
 //   blocked  — the module CDN OUTSIDE its two allowlisted paths (path scoping)
 //   allowed  — the bundler's own module origins, the frame's own origin, and the
 //              SDK MessagePort (not CSP-governed — the control assertion)
+//   allowed  — the brand fonts that `m3.html` links, from its own origin
 //   blocked  — WebRTC, by the `Connection-Allowlist` header: from a `blob:` page
 //              the frame moves itself to, and from a `srcdoc` child frame. Neither
 //              has the stub of `m3.html`, whose error is checked separately. These
@@ -161,6 +162,19 @@ const MAIN = `
     port.postMessage('ping');
     setTimeout(() => res('no-reply'), 1000);
   }));
+`;
+/** One of each brand font that an app may name without bringing it along. */
+const BRAND_FONTS = [
+  '900 1em "Gabarito"',
+  '700 1em "Public Sans"',
+  'italic 700 1em "Space Mono"',
+  '600 1em "Geist"',
+  '500 1em "Geist Mono"',
+];
+const FONTS = `
+  for (const font of ${JSON.stringify(BRAND_FONTS)}) {
+    await record(font, () => document.fonts.load(font, 'A').then((faces) => faces.length));
+  }
 `;
 const FORM = `
   const f = document.createElement('form');
@@ -456,6 +470,7 @@ const docs = {
   roots: ROOTS,
   objects: OBJECTS,
   main: MAIN,
+  fonts: FONTS,
   form: FORM,
   nav: NAV,
   navlisted: NAV_LISTED,
@@ -517,6 +532,8 @@ const LANDING_PROBE = [
 const landingDoc = m3WithoutMeta.replace('</body>', LANDING_PROBE + '</body>');
 
 fs.writeFileSync(join(DIST, '__drill_landing.html'), landingDoc);
+
+const CONTENT_TYPES = { '.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2' };
 
 const parentHtml = (doc, flags, withPort, query) => `<!doctype html><meta charset=utf-8><body><script>
 const f = document.createElement('iframe');
@@ -608,9 +625,8 @@ const makeServer = ({ csp, allowlist, spaDestination, site, parentCsp }) =>
         return res.end('nope');
       }
     }
-    const ext = path.extname(file);
     res.writeHead(200, {
-      'content-type': ext === '.js' ? 'text/javascript' : 'text/html',
+      'content-type': CONTENT_TYPES[path.extname(file)] ?? 'text/html',
       'access-control-allow-origin': '*',
       ...(csp ? { 'content-security-policy': csp } : {}),
       ...(allowlist ? { 'connection-allowlist': allowlist } : {}),
@@ -746,6 +762,7 @@ const run = async (doc, { flags = '', port = false, wait, origin = PORT, query =
 };
 
 const main = await run('main', { port: true, wait: 'window.__probe !== undefined' });
+const fonts = await run('fonts', { wait: 'window.__probe !== undefined' });
 const form = await run('form', { flags: 'allow-forms', wait: 'window.__probe !== undefined' });
 // A refused navigation may load nothing, so this waits a fixed time for an arrival.
 const FIXED_TIME = 'new Promise((r) => setTimeout(() => r(true), 2000))';
@@ -875,6 +892,10 @@ const checks = [
   [
     'native form POST is CSP-blocked (form-action, isolated from the sandbox flag)',
     violated(form, 'form-action', 'attacker.example/f'),
+  ],
+  [
+    'the brand fonts load from the frame, though no app names them',
+    BRAND_FONTS.every((font) => fonts.probe?.results[font]?.value === 1) && fonts.probe.violations.length === 0,
   ],
   ['no attacker request escaped the frame', main.attackerRequests.length === 0 && form.attackerRequests.length === 0],
   // These ran with neither the header nor the `script-src` of the built `m3.html`
