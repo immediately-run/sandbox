@@ -42,6 +42,9 @@
  *    to this build's own scripts, so such a page can't run the app's script. With
  *    the stub, that closes WebRTC in a browser without the header. The page may
  *    still load the bundler, which refuses to start there (`servedDocumentGuard.ts`).
+ *  - `index.html` starts the same bundler with neither the stub nor that `script-src`.
+ *    The `-m3` site redirects to `m3.html` instead of serving it, so an app that moves
+ *    its frame there while the host reloads it starts in the hardened document.
  *
  * The header has no `<meta>` form, and a dev server serves `src/m3.html` as it is.
  * So `local.immediately.run` has the stub, but neither of the other two.

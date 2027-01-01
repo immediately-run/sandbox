@@ -285,7 +285,8 @@ describe('M3 per-frame CSP (UI_AS_APPS §G1a / R3-234)', () => {
     // ORIGIN: a second Hosting site serving the same `dist`, where every path
     // answers with the M3 policy and every extensionless route resolves to the
     // hardened document. There is then no policy-free document to reach
-    // same-origin, whatever the frame navigates to.
+    // same-origin, whatever the frame navigates to. The header's policy is the wider
+    // one, though: only `m3.html` has the stub and the strict `script-src`.
     const hosting = JSON.parse(readFileSync(join(SRC, '..', 'firebase.json'), 'utf8')).hosting;
     const m3Site = hosting.find((h: { site: string }) => h.site.endsWith('-m3'));
 
@@ -296,7 +297,7 @@ describe('M3 per-frame CSP (UI_AS_APPS §G1a / R3-234)', () => {
 
     it('applies the policy to EVERY path, not just /m3.html', () => {
       // `source: '**'` is the whole point — a per-file header would leave
-      // `/index.html` on this origin policy-free, which is the hole again.
+      // `/test-realm.html` on this origin policy-free, which is the hole again.
       const catchAll = m3Site.headers.find((h: { source: string }) => h.source === '**');
       expect(catchAll).toBeDefined();
       const value = (key: string) => catchAll.headers.find((h: { key: string }) => h.key === key)?.value;
@@ -317,6 +318,20 @@ describe('M3 per-frame CSP (UI_AS_APPS §G1a / R3-234)', () => {
       // An app's client-side routes must keep working (value 3), and on this
       // origin they must land on m3.html — never index.html.
       expect(m3Site.rewrites).toEqual([{ source: '**/!(*.@(js|js.map|html))', destination: '/m3.html' }]);
+    });
+
+    it.each(['/index.html', '/'])('redirects %s to the hardened document', (source) => {
+      // Hosting serves `index.html` for both, before it looks at the rewrites.
+      expect(m3Site.redirects).toContainEqual({ source, destination: '/m3.html', type: 302 });
+    });
+
+    it('does not have index.html at all, so an address that no redirect matches is a 404', () => {
+      expect(m3Site.ignore).toEqual(['index.html', ...hosting[0].ignore]);
+    });
+
+    it('leaves the first site, which serves index.html to every other stance, as it was', () => {
+      expect(hosting[0].redirects).toBeUndefined();
+      expect(hosting[0].ignore).not.toContain('index.html');
     });
 
     it('keeps the CORS headers the opaque-origin frame needs for its own chunks', () => {
