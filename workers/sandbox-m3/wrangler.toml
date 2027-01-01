@@ -1,0 +1,42 @@
+# sandbox-m3.immediately.run. OpenTofu owns the hostname, so no route or custom domain is declared here.
+name = "sandbox-m3"
+main = "worker.ts"
+compatibility_date = "2026-09-01"
+compatibility_flags = ["global_fetch_strictly_public"]
+workers_dev = false
+preview_urls = false
+
+# Runs in the directory that wrangler was started in, which is the root of the repository.
+[build]
+command = "node scripts/build-worker-assets.mjs sandbox-m3"
+
+# The Worker answers every request, and decides on every redirect, fallback and 404 itself.
+[assets]
+directory = "../../dist-workers/sandbox-m3"
+binding = "ASSETS"
+run_worker_first = true
+html_handling = "none"
+not_found_handling = "none"
+
+# An invocation log and a trace hold the request, with its headers. That leaves what the Worker
+# logs, which is nothing, and its exceptions, so the rate can be the highest.
+[observability]
+enabled = true
+head_sampling_rate = 1
+redact_query_string = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = false
+
+[observability.traces]
+enabled = false
+
+[observability.issues]
+enabled = false
+
+[env.staging]
+name = "sandbox-m3-staging"
+workers_dev = false
+preview_urls = false

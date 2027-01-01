@@ -1,0 +1,6 @@
+/CODEOWNERS @neumark
+/.github/CODEOWNERS @neumark
+/bindings.allow.json @neumark
+/scripts/check-bindings.py @neumark
+/scripts/test-bindings.py @neumark
+/scripts/bindings.md @neumark
